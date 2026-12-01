@@ -1,0 +1,63 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { openDatabase } from "./database.js";
+
+const directories: string[] = [];
+
+afterEach(() => {
+  for (const directory of directories.splice(0)) {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+describe("SQLite Day 0 schema", () => {
+  it("creates four tables, round-trips messages by seq, and rolls back a transaction", () => {
+    const directory = mkdtempSync(join(tmpdir(), "eduharness-sqlite-"));
+    directories.push(directory);
+    const database = openDatabase(join(directory, "smoke.sqlite"));
+
+    try {
+      expect(database.prepare("PRAGMA journal_mode").get()).toMatchObject({ journal_mode: "wal" });
+      expect(database.prepare("PRAGMA foreign_keys").get()).toMatchObject({ foreign_keys: 1 });
+      const tables = database
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .all()
+        .map((row) => row.name);
+      expect(tables).toEqual(["compactions", "messages", "run_telemetry", "sessions"]);
+
+      database
+        .prepare(
+          "INSERT INTO sessions (session_id, created_at, updated_at, phase, status) VALUES (?, ?, ?, ?, ?)",
+        )
+        .run("session-1", 1, 1, "probe", "active");
+      const insertMessage = database.prepare(
+        "INSERT INTO messages (message_id, session_id, seq, role, native_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      );
+      insertMessage.run("message-2", "session-1", 2, "assistant", '{"text":"second"}', 2);
+      insertMessage.run("message-1", "session-1", 1, "user", '{"text":"first"}', 1);
+      expect(
+        database
+          .prepare("SELECT seq, native_json FROM messages WHERE session_id = ? ORDER BY seq")
+          .all("session-1"),
+      ).toEqual([
+        { seq: 1, native_json: '{"text":"first"}' },
+        { seq: 2, native_json: '{"text":"second"}' },
+      ]);
+
+      expect(() => {
+        database.exec("BEGIN;");
+        insertMessage.run("rolled-back", "session-1", 3, "assistant", "{}", 3);
+        database.exec("ROLLBACK;");
+      }).not.toThrow();
+      expect(
+        database
+          .prepare("SELECT COUNT(*) AS count FROM messages WHERE message_id = ?")
+          .get("rolled-back"),
+      ).toMatchObject({ count: 0 });
+    } finally {
+      database.close();
+    }
+  });
+});

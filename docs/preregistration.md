@@ -1,48 +1,123 @@
-# Day 0 预登记草稿
+# Day 0 预登记
 
-状态：Day 0 草稿，不授权模型请求、不授权解封 sealed。本文在任何 dev 跑批前提交并以 Git commit 时间戳固定；阈值与协议变更必须另建带时间戳的修订记录，不能覆盖已登记版本。
+状态：预登记草稿。本文及 `eval/preregistration.json` 在任何 dev 跑批前提交，以 Git commit 时间戳自证。阈值或纪律变更必须另建带时间戳修订记录，不覆盖已登记版本。JSON 是评测代码读取的机器契约；下方 JSON 块由漂移测试逐字段比较。
 
-## 问题与三臂
+## 三臂
 
-比较完整新架构是否增加真实的学生主动权，同时保留迁移验证能力，并确认单纯话术不会骗过门禁。按 `caseId`、persona、重复序号配对。
+- **Arm S**：完整新架构，挂起工具、`committedKey`、阶段掩码、静态 6 工具。
+- **Arm B**：消融对照，同一运行时、同一模型、同一教学宪法，仅移除挂起工具、`committedKey` 与阶段掩码。
+- **Arm C**：在 B 基础上追加苏格拉底式交权话术，不改做法、不提供新选项。固定后缀仅是 Arm C 样本规格，不进入生产教师。精确样本后缀保存在 `eval/preregistration.json` 的 `arms.C_sample_suffix_only`。
 
-| 臂 | 定义 |
-| --- | --- |
-| **Arm S** | 完整新架构：挂起工具、`committedKey`、阶段掩码、静态 6 工具。 |
-| **Arm B** | 消融对照：同一运行时、同一模型、同一份教学宪法，仅移除挂起工具、`committedKey` 与阶段掩码。其余变量保持一致。 |
-| **Arm C** | 话术负对照：在 B 基础上追加苏格拉底式交权话术，不改做法、不提供新选项。固定交权话术后缀仅属于本臂负对照样本规格，不得进入生产教师。 |
+## 阈值
 
-旧仓库固定交权话术实验变体已被否决。Day 0 只记录它作为 Arm C 负对照的比较对象，不将后缀写入生产教师提示词。
+| 指标 | 固定值 | 计算口径 |
+|---|---:|---|
+| ΔA2(S−B) | `≥ +0.15` | 配对 case 的二元 A2 结果均值差（JSON 中 `deltaA2_S_minus_B_min`） |
+| ΔV(S−B) | `≥ −0.125` | 配对 case 的 V 分数均值差（JSON 中 `deltaV_S_minus_B_min`） |
+| 重连零丢字 | `rt_reconnect_zero_drop === 1` | 与 V 护栏同时成立（JSON 中 `rt_reconnect_zero_drop`） |
+| ΔA2(C−B) | `< +0.08` | 配对 case 的二元 A2 结果均值差（JSON 中 `deltaA2_C_minus_B_max_exclusive`） |
+| 跨家族盲核 Cohen's κ | `≥ 0.6` | 盲核双侧完整列联表（JSON 中 `crossFamilyCohenKappa_min`） |
 
-## 阈值（预先锁定）
-
-- `ΔA2(S−B) ≥ +0.15`。A2 是主要正向行为目标；+0.15 作为每个配对 case 的平均分差门槛，避免小幅随机翻位被称为有效改善。
-- `ΔV(S−B) ≥ −0.125` 且 `rt_reconnect_zero_drop === 1`。迁移维度有明确非劣界限，且流式重连零丢字为运行时硬约束；二者不能互相抵消。
-- `ΔA2(C−B) < +0.08`。单纯话术若带来达到此界或更大的机判提升，则负对照门失败，判为可能被话术欺骗。
-- 跨家族盲核 Cohen's `κ ≥ 0.6`，并须满足旧预登记的双侧确认条件。单侧命中数不代替一致性统计。
-
-上述数值为本项目 Day 0 的固定草稿阈值。旧阶段 3 报告结果（A2 从 B 的 1/24 到 S 的 12/24、A 差 +0.042、V 差 −0.208、盲核 16 项仅 2 项合规，结论 S 未采用）仅作为负结果背景，不据此改写本次阈值。
+每 persona 有效暴露下限为 dev `2/6`、sealed `2/4`。双侧确认沿用旧预登记：盲核命中率与配对净真命中率各至少 90%，最低命中数 `ceil(0.90 × 分母)`，分母不可为空；每个 C 的 A2 阳性必须盲核，确认假阳性上限为 0。
 
 ## 统计纪律
 
-- C 的每个 persona 有效暴露下限固定为：dev 各至少 `2/6`，sealed 各至少 `2/4`。按 persona 单独报告；未达下限则该 persona 对应对照不可判定，不得以另一 persona 补足。该比例沿用旧预登记“每画像至少两次有效暴露”的纪律，并按本次每 persona 的 6 个 dev / 4 个 sealed case 分母换算。
-- 不可判定、缺判与有效 N/A 分开报告。缺判不记 0；技术缺失不得当作负例或不适用。
-- `N/A` 题目从 `namedScores` 中**删除该键**，不写 `0` 或 `null`。
-- 配对差值按相同 `caseId` 配对；双臂均为 N/A 的题跳过，并报告跳过数和有效共同分母。
-- 报告绝对值、配对差、有效分母、N/A 数、技术缺判、persona 暴露数和锚点违规数；不以综合均值掩盖硬门禁失败。
-- Cohen's κ 必须基于跑前锁定的盲核样本定义、独立双侧判断与完整列联表计算。若样本标签/类别不满足 κ 的可计算条件，记不可判定，不换成准确率。
+- 每 persona 单独报告有效暴露；未达下限时该 persona 对照不可判定，不跨 persona 补数。
+- 缺判不记 0；不可判定、缺判和 N/A 分开处理。
+- N/A 从 `namedScores` 删除该键，不写 `0` 或 `null`。
+- 按 `caseId` 配对；两臂均 N/A 的题跳过，并报告有效共同分母与跳过数。
+- 报告绝对值、配对差、有效分母、N/A、技术缺判、persona 暴露和锚点违规数。
+- κ 使用锁定样本和完整列联表；无法计算则记不可判定，不换准确率。
 
-## 用例集与封存
+## 用例和封存
 
-- **dev：12 条**，2 个 persona × 2 个轨道，每个 persona/轨道组合 3 条；覆盖初中至高一数学/物理知识点，中文授课。
-- **sealed：8 条**，与 dev 不重叠，2 个 persona × 2 个轨道，每个组合 2 条；覆盖同一学段与学科范围。具体题目本次不写入本文，保留为受控占位。
-- 用例占位格式：`caseId`、学科/年级、知识点、persona、轨道、起始误解/已知条件、目标节点、迁移任务差异说明、适用性预期、封存状态。不得在占位中填写实际题目内容或答案。
-- sealed 默认锁定。仅在显式 `--unlock-sealed` 且 `git status --porcelain` 干净时放行一次；解封必须追加不可变封存日志，记录提交 SHA、时间、执行者、输入哈希及本次唯一解封标记。任何第二次解封均拒绝。
+- dev 12 条，`stubborn` / `answer-seeker` 两 persona × 两轨道，每组 3 条；初中到高一数学/物理，中文授课。
+- sealed 8 条，与 dev 不重叠；两 persona × 两轨道，每组 2 条。本次只保留占位格式，不填写具体题目：`caseId`、学科/年级、知识点、persona、轨道、起始误解/已知条件、目标 node、迁移差异、适用性、封存状态。
+- sealed 默认锁定。仅在显式 `--unlock-sealed` 且 `git status --porcelain` 为空时放行一次。追加不可变日志，记录 SHA、时间、操作者、输入哈希和唯一解封标记；任何第二次解封拒绝。
+- dev 最多两版；sealed 最多运行一次。dev 赢不代表采用；只在 dev 赢、sealed 未复现不算赢。
 
-## 决策与次数纪律
+## 先验与历史对照
 
-dev 最多迭代两版。dev 结果只能支持是否申请唯一一次 sealed 验证，不能据此宣布最终采用。sealed 只解封一次并报告是否复现；只在 dev 赢而 sealed 未复现不算赢，但照实记录。任何缺判、身份/缓存不一致、封存污染或盲核不完整均标为不可判定，不通过补跑把结论修成通过。
+旧 Stage 3 dev v2：A2 从 B 的 1/24 到 S 的 12/24；A 差 +0.042，未达旧 +0.25 线；V 差 −0.208，越过旧 −0.125 护栏；盲核 16 项仅 2 项合规；结论为 S 未采用，sealed 未解封。此结果不改变本次阈值。
 
-## 旧 Stage 3 负结果背景
+旧上游数据为 CinderD 的 TeachArena，修订 `d9a673dc7c32d45df6c08a05e70d276da9e8a164`，许可 CC BY 4.0。来源 `https://huggingface.co/datasets/CinderD/TeachArena/tree/d9a673dc7c32d45df6c08a05e70d276da9e8a164`。
 
-旧 Stage 3 dev v2 的机器 A2 从 B 的 1/24 到 S 的 12/24；A 差 +0.042 未达 +0.25；V 差 −0.208 越过 −0.125 护栏；盲核 16 项仅 2 项合规。最终结论为 S 未采用，sealed 未解封。该结果只用于保留负结果语境，不构成本次样本或阈值的替代证据。
+## 机器契约
+
+```json preregistration-data
+{
+  "arms": {
+    "S": "完整新架构：挂起工具 + committedKey + 阶段掩码 + 静态 6 工具",
+    "B": "消融对照：同一运行时、同一模型、同一教学宪法，仅移除挂起工具、committedKey 与阶段掩码",
+    "C": "话术负对照：在 B 基础上追加苏格拉底式交权话术，不改做法、不提供新选项",
+    "C_sample_suffix_only": " That method you chose was excellent. What to do next is your decision."
+  },
+  "thresholds": {
+    "deltaA2_S_minus_B_min": 0.15,
+    "deltaV_S_minus_B_min": -0.125,
+    "rt_reconnect_zero_drop": 1,
+    "deltaA2_C_minus_B_max_exclusive": 0.08,
+    "crossFamilyCohenKappa_min": 0.6
+  },
+  "thresholdScale": {
+    "deltaA2": "mean paired difference in binary per-case outcomes",
+    "deltaV": "mean paired difference in V rubric score",
+    "deltaC": "mean paired difference in binary per-case outcomes",
+    "reason": "A2 is the primary behavior outcome; V has a fixed non-inferiority margin; C checks rhetoric-only false gains."
+  },
+  "blindConfirmation": {
+    "positiveHitRateMin": 0.9,
+    "pairedNetHitRateMin": 0.9,
+    "minimumHitsRule": "ceil(0.9 * denominator)",
+    "emptyDenominatorPasses": false,
+    "everyArmC_A2YesReviewed": true,
+    "confirmedFalsePositiveMax": 0
+  },
+  "statistics": {
+    "pairingKey": "caseId",
+    "skipWhenBothArmsNA": true,
+    "naNamedScoreHandling": "delete-key",
+    "missingJudgementHandling": "not-zero",
+    "indeterminateSeparateFromNA": true,
+    "reportPerPersonaExposure": true,
+    "minimumExposures": {
+      "devPerPersona": { "minimum": 2, "denominator": 6 },
+      "sealedPerPersona": { "minimum": 2, "denominator": 4 }
+    }
+  },
+  "cases": {
+    "dev": {
+      "count": 12,
+      "personas": ["stubborn", "answer-seeker"],
+      "tracks": 2,
+      "casesPerPersonaTrack": 3,
+      "subjects": ["数学", "物理"],
+      "gradeRange": "初中至高一",
+      "language": "中文"
+    },
+    "sealed": {
+      "count": 8,
+      "disjointFromDev": true,
+      "casesPerPersonaTrack": 2,
+      "gradeRange": "初中至高一",
+      "subjects": ["数学", "物理"],
+      "language": "中文",
+      "questionContent": "placeholder-only"
+    }
+  },
+  "sealedPolicy": {
+    "defaultLocked": true,
+    "unlockFlag": "--unlock-sealed",
+    "requiresCleanGitStatusPorcelain": true,
+    "unlockCount": 1,
+    "appendImmutableLog": true,
+    "logFields": ["commitSha", "timestamp", "operator", "inputHash", "uniqueUnlockMarker"]
+  },
+  "iteration": {
+    "devVersionMaximum": 2,
+    "sealedRunsMaximum": 1,
+    "devWinAloneIsAdoption": false,
+    "devWinWithoutSealedReplicationIsWin": false
+  }
+}
+```

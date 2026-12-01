@@ -1,0 +1,54 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.9/schema.json",
+  "files": { "ignoreUnknown": true, "includes": ["**", "!.git", "!node_modules", "!**/dist"] },
+  "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2, "lineWidth": 100 },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "suspicious": { "noExplicitAny": "off" }
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["packages/core/src/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["node:*", "fs", "fs/*", "fs-extra", "path", "path/*", "http", "http/*", "https", "https/*", "hono", "hono/*", "@hono/*", "axios", "got", "undici", "sqlite", "sqlite/*", "sqlite3", "better-sqlite3", "@libsql/*"],
+                    "message": "packages/core must remain pure and IO-free"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/web/src/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["**/apps/server/**", "**/server/**", "../../server", "../../server/*", "../server/*", "@eduharness/server", "@eduharness/server/*"],
+                    "message": "apps/web cannot import server implementation"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

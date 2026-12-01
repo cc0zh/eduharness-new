@@ -1,0 +1,17 @@
+{
+  "name": "@eduharness/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node dist/server.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json && node scripts/copy-schema.mjs"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.19.9",
+    "@eduharness/core": "workspace:*",
+    "hono": "^4.13.23"
+  }
+}

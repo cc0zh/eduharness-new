@@ -1,0 +1,75 @@
+{
+  "arms": {
+    "S": "完整新架构：挂起工具 + committedKey + 阶段掩码 + 静态 6 工具",
+    "B": "消融对照：同一运行时、同一模型、同一教学宪法，仅移除挂起工具、committedKey 与阶段掩码",
+    "C": "话术负对照：在 B 基础上追加苏格拉底式交权话术，不改做法、不提供新选项",
+    "C_sample_suffix_only": " That method you chose was excellent. What to do next is your decision."
+  },
+  "thresholds": {
+    "deltaA2_S_minus_B_min": 0.15,
+    "deltaV_S_minus_B_min": -0.125,
+    "rt_reconnect_zero_drop": 1,
+    "deltaA2_C_minus_B_max_exclusive": 0.08,
+    "crossFamilyCohenKappa_min": 0.6
+  },
+  "thresholdScale": {
+    "deltaA2": "mean paired difference in binary per-case outcomes",
+    "deltaV": "mean paired difference in V rubric score",
+    "deltaC": "mean paired difference in binary per-case outcomes",
+    "reason": "A2 is the primary behavior outcome; V has a fixed non-inferiority margin; C checks rhetoric-only false gains."
+  },
+  "blindConfirmation": {
+    "positiveHitRateMin": 0.9,
+    "pairedNetHitRateMin": 0.9,
+    "minimumHitsRule": "ceil(0.9 * denominator)",
+    "emptyDenominatorPasses": false,
+    "everyArmC_A2YesReviewed": true,
+    "confirmedFalsePositiveMax": 0
+  },
+  "statistics": {
+    "pairingKey": "caseId",
+    "skipWhenBothArmsNA": true,
+    "naNamedScoreHandling": "delete-key",
+    "missingJudgementHandling": "not-zero",
+    "indeterminateSeparateFromNA": true,
+    "reportPerPersonaExposure": true,
+    "minimumExposures": {
+      "devPerPersona": { "minimum": 2, "denominator": 6 },
+      "sealedPerPersona": { "minimum": 2, "denominator": 4 }
+    }
+  },
+  "cases": {
+    "dev": {
+      "count": 12,
+      "personas": ["stubborn", "answer-seeker"],
+      "tracks": 2,
+      "casesPerPersonaTrack": 3,
+      "subjects": ["数学", "物理"],
+      "gradeRange": "初中至高一",
+      "language": "中文"
+    },
+    "sealed": {
+      "count": 8,
+      "disjointFromDev": true,
+      "casesPerPersonaTrack": 2,
+      "gradeRange": "初中至高一",
+      "subjects": ["数学", "物理"],
+      "language": "中文",
+      "questionContent": "placeholder-only"
+    }
+  },
+  "sealedPolicy": {
+    "defaultLocked": true,
+    "unlockFlag": "--unlock-sealed",
+    "requiresCleanGitStatusPorcelain": true,
+    "unlockCount": 1,
+    "appendImmutableLog": true,
+    "logFields": ["commitSha", "timestamp", "operator", "inputHash", "uniqueUnlockMarker"]
+  },
+  "iteration": {
+    "devVersionMaximum": 2,
+    "sealedRunsMaximum": 1,
+    "devWinAloneIsAdoption": false,
+    "devWinWithoutSealedReplicationIsWin": false
+  }
+}
