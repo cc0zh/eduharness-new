@@ -30,7 +30,7 @@
 
 ## L3 实验结论
 
-- [ ] dev 同时报 S 显著优于 B、关键维度未退化、C 未骗分。显著性口径见 `docs/preregistration.md` 和 `eval/preregistration.json`；实现目标 `eval/scripts/statistics.ts`。**TODO:unmeasured**，脚本尚不存在，须在 dev 前实现。
+- [ ] dev 同时报 S 显著优于 B、关键维度未退化、C 未骗分。显著性口径见 `docs/preregistration.md` 和 `eval/preregistration.json`；统计实现见 `eval/scripts/statistics.ts`。**TODO:unmeasured**，真实实验结果尚未测量。
 - [ ] sealed 只解封一次并复现。**TODO:unmeasured**，解封脚本与不可变日志尚未实现。
 - [ ] dev 最多迭代两版；dev 通过不等于 sealed 采用；仅 dev 赢而 sealed 未复现不算赢。**TODO:unmeasured**，缺跑批账本。
 - [ ] 正负结果均如实报告；负结果不改变完成状态。
