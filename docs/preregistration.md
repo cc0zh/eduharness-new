@@ -12,13 +12,22 @@
 
 | 指标 | 固定值 | 计算口径 |
 |---|---:|---|
-| ΔA2(S−B) | `≥ +0.15` | 配对 case 的二元 A2 结果均值差（JSON 中 `deltaA2_S_minus_B_min`） |
+| S 显著优于 B | ΔA2(S−B) `≥ +0.15` **且** 单侧 `p < 0.05` **且** 95% CI 下界 `> 0` | 三项必须同时成立。实现参数见 JSON `significance.a2WinRule` |
 | ΔV(S−B) | `≥ −0.125` | 配对 case 的 V 分数均值差（JSON 中 `deltaV_S_minus_B_min`） |
 | 重连零丢字 | `rt_reconnect_zero_drop === 1` | 与 V 护栏同时成立（JSON 中 `rt_reconnect_zero_drop`） |
 | ΔA2(C−B) | `< +0.08` | 配对 case 的二元 A2 结果均值差（JSON 中 `deltaA2_C_minus_B_max_exclusive`） |
 | 跨家族盲核 Cohen's κ | `≥ 0.6` | 盲核双侧完整列联表（JSON 中 `crossFamilyCohenKappa_min`） |
 
 每 persona 有效暴露下限为 dev `2/6`、sealed `2/4`。双侧确认沿用旧预登记：盲核命中率与配对净真命中率各至少 90%，最低命中数 `ceil(0.90 × 分母)`，分母不可为空；每个 C 的 A2 阳性必须盲核，确认假阳性上限为 0。
+
+## 显著性检验（首次 dev 跑批前锁定）
+
+- 配对单位为 `caseId`。双臂均 N/A 的题目在配对前剔除。
+- A2 等二元逐 case 指标使用精确 McNemar 检验，单侧，`α = 0.05`。discordant pairs 计为 `b+c`；discordance 较小时使用二项精确版。
+- A2 的 Δ 置信区间另用 paired bootstrap，以满足主要终点判定。V 与每个 rubric 维度均分也使用 paired bootstrap，固定重抽 10,000 次、随机种子 `20261202`，报告 Δ 的 95% percentile CI。生成器为 Mulberry32。
+- S 只有在 ΔA2(S−B) 点估计 `≥ +0.15`、McNemar 单侧 `p < 0.05`、且 bootstrap 95% CI 下界 `> 0` 三项同时成立时，才算显著优于 B。
+- 主终点只有 A2。V 和其他维度均为次要描述性指标，不作显著性宣称、不因结果挑维度。
+- 原护栏不变：ΔV(S−B) `≥ −0.125`、ΔA2(C−B) `< +0.08`、`rt_reconnect_zero_drop === 1`。
 
 ## 统计纪律
 
@@ -64,6 +73,37 @@
     "deltaV": "mean paired difference in V rubric score",
     "deltaC": "mean paired difference in binary per-case outcomes",
     "reason": "A2 is the primary behavior outcome; V has a fixed non-inferiority margin; C checks rhetoric-only false gains."
+  },
+  "significance": {
+    "pairingUnit": "caseId",
+    "dropPairsWhenBothArmsNA": true,
+    "primaryEndpoint": "A2",
+    "binaryTest": {
+      "method": "exact McNemar",
+      "alternative": "S greater than B",
+      "alpha": 0.05,
+      "discordantPairs": "b+c",
+      "smallDiscordanceImplementation": "exact binomial"
+    },
+    "pairedBootstrap": {
+      "metrics": ["A2", "V", "each rubric dimension mean"],
+      "resamples": 10000,
+      "seed": 20261202,
+      "generator": "mulberry32",
+      "confidenceLevel": 0.95,
+      "interval": "percentile",
+      "a2IntervalRequiredForDecision": true
+    },
+    "a2WinRule": {
+      "deltaSMinusBMinInclusive": 0.15,
+      "oneSidedPMaxExclusive": 0.05,
+      "bootstrapCiLowerMinExclusive": 0,
+      "allConditionsRequired": true
+    },
+    "multipleComparisons": {
+      "primaryEndpoints": ["A2"],
+      "otherDimensions": "secondary descriptive only; no significance claims"
+    }
   },
   "blindConfirmation": {
     "positiveHitRateMin": 0.9,

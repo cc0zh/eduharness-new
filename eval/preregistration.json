@@ -18,6 +18,37 @@
     "deltaC": "mean paired difference in binary per-case outcomes",
     "reason": "A2 is the primary behavior outcome; V has a fixed non-inferiority margin; C checks rhetoric-only false gains."
   },
+  "significance": {
+    "pairingUnit": "caseId",
+    "dropPairsWhenBothArmsNA": true,
+    "primaryEndpoint": "A2",
+    "binaryTest": {
+      "method": "exact McNemar",
+      "alternative": "S greater than B",
+      "alpha": 0.05,
+      "discordantPairs": "b+c",
+      "smallDiscordanceImplementation": "exact binomial"
+    },
+    "pairedBootstrap": {
+      "metrics": ["A2", "V", "each rubric dimension mean"],
+      "resamples": 10000,
+      "seed": 20261202,
+      "generator": "mulberry32",
+      "confidenceLevel": 0.95,
+      "interval": "percentile",
+      "a2IntervalRequiredForDecision": true
+    },
+    "a2WinRule": {
+      "deltaSMinusBMinInclusive": 0.15,
+      "oneSidedPMaxExclusive": 0.05,
+      "bootstrapCiLowerMinExclusive": 0,
+      "allConditionsRequired": true
+    },
+    "multipleComparisons": {
+      "primaryEndpoints": ["A2"],
+      "otherDimensions": "secondary descriptive only; no significance claims"
+    }
+  },
   "blindConfirmation": {
     "positiveHitRateMin": 0.9,
     "pairedNetHitRateMin": 0.9,
