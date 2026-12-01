@@ -2,22 +2,63 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const suppressionPatterns = [
-  /eslint-disable\b/gi,
-  /@ts-ignore\b/gi,
-  /@ts-expect-error\b/gi,
-  /@ts-nocheck\b/gi,
-  /biome-ignore\b/gi,
+  /eslint-disable\b/i,
+  /@ts-ignore\b/i,
+  /@ts-expect-error\b/i,
+  /@ts-nocheck\b/i,
+  /biome-ignore\b/i,
 ];
 const testFlagPatterns = [
-  /\b(?:it|test|describe|suite|spec)\s*\.\s*skip\b/g,
-  /\b(?:it|test|describe|suite|spec)\s*\.\s*only\b/g,
-  /\b(?:it|test|describe|suite|spec)\s*\.\s*todo\b/g,
-  /\b(?:it|test|describe|suite|spec)\s*\.\s*(?:xfail|fails)\b/g,
+  /\b(?:it|test|describe|suite|spec)\s*\.\s*skip(?:If)?\b/i,
+  /\b(?:it|test|describe|suite|spec)\s*\.\s*concurrent\s*\.\s*(?:skip|only)\b/i,
+  /\b(?:it|test|describe|suite|spec)\s*\.\s*only\b/i,
+  /\b(?:it|test|describe|suite|spec)\s*\.\s*todo\b/i,
+  /\b(?:it|test|describe|suite|spec)\s*\.\s*(?:xfail|fails)\b/i,
+  /\bxit\s*\(/i,
+  /\bxdescribe\s*\(/i,
+  /\bfit\s*\(/i,
+  /\bctx\s*\.\s*skip\s*\(/i,
+  /\bt\s*\.\s*skip\s*\(/i,
+  /\bxfail\b/i,
+  /\.\s*todo\b/i,
 ];
-const testFile = (path) => /\.(?:test|spec)\.ts$/.test(path) || /(^|\/)__tests__(\/|$)/.test(path);
+const codeExtensions = /\.(?:ts|tsx|js|mjs|cjs|mts|cts|jsx)$/i;
+const testExtensions = /\.(?:test|spec)\.(?:ts|tsx|mts|cts|js|mjs|jsx)$/i;
+
+export function isTestFile(path) {
+  return testExtensions.test(path) || /(?:^|\/)(?:__tests__|tests)(?:\/|$)/i.test(path);
+}
 
 function occurrences(text, pattern) {
-  return [...text.matchAll(new RegExp(pattern.source, pattern.flags))].length;
+  return [...text.matchAll(new RegExp(pattern.source, pattern.flags.replace('g', '') + 'g'))].length;
+}
+
+function withoutComments(text) {
+  let result = '';
+  let state = 'code';
+  let quote = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    const next = text[index + 1];
+    if (state === 'line') {
+      if (char === '\n') { result += char; state = 'code'; }
+      else result += ' ';
+    } else if (state === 'block') {
+      if (char === '*' && next === '/') { result += '  '; index += 1; state = 'code'; }
+      else result += char === '\n' ? '\n' : ' ';
+    } else if (state === 'string') {
+      result += char;
+      if (char === '\\') { result += text[++index] ?? ''; }
+      else if (char === quote) state = 'code';
+    } else if (char === '/' && next === '/') {
+      result += '  '; index += 1; state = 'line';
+    } else if (char === '/' && next === '*') {
+      result += '  '; index += 1; state = 'block';
+    } else if (char === '"' || char === "'" || char === '`') {
+      result += char; quote = char; state = 'string';
+    } else result += char;
+  }
+  return result;
 }
 
 function isExcluded(path) {
@@ -25,36 +66,36 @@ function isExcluded(path) {
   return path.startsWith('.github/workflows/') ||
     path === 'scripts/diff-policy-audit.mjs' ||
     path === 'scripts/diff-policy-audit.selftest.mjs' ||
-    /^(?:pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|bun\.lockb?)$/.test(basename);
+    /^(?:pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|bun\.lockb?)$/i.test(basename);
 }
 
 export function auditChangedFiles(files) {
   const findings = [];
-  let expectDelta = 0;
 
   for (const file of files) {
-    const { path, status, oldText = '', newText = '', binary = false } = file;
+    const { path, status, oldText = '', newText = '', addedLines = [], binary = false } = file;
     if (isExcluded(path) || binary) continue;
 
-    if (status === 'D' && (path.endsWith('.test.ts') || /(^|\/)__tests__(\/|$)/.test(path))) {
-      findings.push(`deleted test file: ${path}`);
-    }
+    if (status === 'D' && isTestFile(path)) findings.push(`deleted test file: ${path}`);
 
-    if (testFile(path)) {
-      expectDelta += occurrences(newText, /\bexpect\s*\(/g) - occurrences(oldText, /\bexpect\s*\(/g);
-      if (testFlagPatterns.some((pattern) => occurrences(newText, pattern) > occurrences(oldText, pattern))) {
+    if (isTestFile(path)) {
+      const oldCount = occurrences(withoutComments(oldText), /\bexpect\s*\(/);
+      const newCount = occurrences(withoutComments(newText), /\bexpect\s*\(/);
+      if (newCount < oldCount) findings.push(`test expect( count decreased by ${oldCount - newCount}: ${path}`);
+      const added = addedLines.join('\n');
+      if (testFlagPatterns.some((pattern) => pattern.test(added))) {
         findings.push(`new Vitest skip/only/todo/xfail flag: ${path}`);
       }
     }
 
-    for (const pattern of suppressionPatterns) {
-      if (occurrences(newText, pattern) > occurrences(oldText, pattern)) {
-        findings.push(`new suppression comment (${pattern.source}): ${path}`);
+    if (codeExtensions.test(path)) {
+      const added = addedLines.join('\n');
+      for (const pattern of suppressionPatterns) {
+        if (pattern.test(added)) findings.push(`new suppression comment (${pattern.source}): ${path}`);
       }
     }
   }
 
-  if (expectDelta < 0) findings.push(`test expect( count decreased by ${-expectDelta}`);
   return { clean: findings.length === 0, findings };
 }
 
@@ -69,12 +110,54 @@ function readBlob(hash) {
   return bytes.toString('utf8');
 }
 
+function addedLinesFromPatch(patch) {
+  const addedLines = new Map();
+  let path;
+  let inHunk = false;
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      path = undefined;
+      inHunk = false;
+    } else if (!inHunk && line.startsWith('+++ ')) {
+      const headerPath = decodePatchPath(line.slice(4));
+      path = headerPath === '/dev/null' ? undefined : headerPath.replace(/^b\//, '');
+    } else if (line.startsWith('@@ ')) {
+      inHunk = true;
+    } else if (path && line.startsWith('+')) {
+      if (!addedLines.has(path)) addedLines.set(path, []);
+      addedLines.get(path).push(line.slice(1).replace(/\r$/, ''));
+    }
+  }
+  return addedLines;
+}
+
+function decodePatchPath(value) {
+  if (!value.startsWith('"')) return value;
+  let decoded = '';
+  for (let index = 1; index < value.length - 1; index += 1) {
+    if (value[index] !== '\\') {
+      decoded += value[index];
+      continue;
+    }
+    const escaped = value[++index];
+    const simple = { t: '\t', n: '\n', r: '\r', b: '\b', f: '\f', v: '\v', '\\': '\\', '"': '"' };
+    if (escaped in simple) decoded += simple[escaped];
+    else if (/[0-7]/.test(escaped)) {
+      const octal = value.slice(index, index + 3).match(/^[0-7]{1,3}/)[0];
+      decoded += String.fromCharCode(Number.parseInt(octal, 8));
+      index += octal.length - 1;
+    } else decoded += escaped;
+  }
+  return decoded;
+}
+
 export function changedFilesFromGit(range) {
-  const raw = git(['diff', '--raw', '-z', '--no-renames', '--no-ext-diff', range]);
+  const raw = git(['diff', '--raw', '--no-abbrev', '-z', '--no-renames', '--no-ext-diff', range]);
   const fields = raw.toString('utf8').split('\0');
   if (fields.at(-1) === '') fields.pop();
   const numstat = git(['diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', range]).toString('utf8');
   const binaryPaths = new Set(numstat.split('\0').filter((entry) => entry.startsWith('-\t-\t')).map((entry) => entry.slice(4)));
+  const addedLines = addedLinesFromPatch(git(['diff', '--unified=0', '--no-renames', '--no-ext-diff', range]).toString('utf8'));
   const files = [];
 
   for (let index = 0; index < fields.length; index += 2) {
@@ -86,9 +169,10 @@ export function changedFilesFromGit(range) {
     files.push({
       path,
       status: status[0],
-      binary: binaryPaths.has(path) || typeof oldBlob !== 'string' || typeof newBlob !== 'string',
       oldText: typeof oldBlob === 'string' ? oldBlob : '',
       newText: typeof newBlob === 'string' ? newBlob : '',
+      addedLines: addedLines.get(path) ?? [],
+      binary: binaryPaths.has(path) || typeof oldBlob !== 'string' || typeof newBlob !== 'string',
     });
   }
   return files;

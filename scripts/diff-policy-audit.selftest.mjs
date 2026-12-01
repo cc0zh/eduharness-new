@@ -100,9 +100,11 @@ test('flags each suppression directive only when it appears on added code lines'
   assert.equal(unchanged.clean, true, 'unchanged directive in context is not introduced');
 
   const moved = auditChangedFiles([file('src/example.ts', {
-    oldText: '// @ts-ignore\n', newText: '// @ts-ignore\n', addedLines: [],
+    oldText: '// @ts-ignore\nconst value = 1;',
+    newText: 'const value = 1;\n// @ts-ignore',
+    addedLines: ['// @ts-ignore'],
   })]);
-  assert.equal(moved.clean, true, 'same-count move/context must not be treated as a new directive');
+  assert.equal(moved.clean, false, 'a suppression moved to an added line remains a new suppression');
 });
 
 test('does not scan markdown', () => {
@@ -114,7 +116,7 @@ test('does not scan markdown', () => {
 });
 
 test('excludes binary content even when it contains a test skip', () => {
-  const result = auditChangedFiles([file('assets/example.bin', {
+  const result = auditChangedFiles([file('assets/example.test.ts', {
     binary: true, newText: 'it.skip("case", fn);', addedLines: ['it.skip("case", fn);'],
   })]);
   assert.deepEqual(result, { clean: true, findings: [] });
@@ -132,7 +134,7 @@ test('excludes audit implementation, workflows, and lockfiles', () => {
   const flaggedText = 'it.skip("case"); eslint-disable';
   const result = auditChangedFiles([
     file('scripts/diff-policy-audit.mjs', { newText: flaggedText, addedLines: [flaggedText] }),
-    file('.github/workflows/ci.yml', { newText: flaggedText, addedLines: [flaggedText] }),
+    file('.github/workflows/ci.test.ts', { newText: flaggedText, addedLines: [flaggedText] }),
     file('pnpm-lock.yaml', { newText: flaggedText, addedLines: [flaggedText] }),
   ]);
   assert.deepEqual(result, { clean: true, findings: [] });
