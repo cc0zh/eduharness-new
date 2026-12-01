@@ -1,3 +1,4 @@
+export * from "./harness.js";
 export * from "./rubric/items.js";
 export type {
   ContentBlock,
