@@ -1,4 +1,5 @@
 {
   "extends": "./tsconfig.json",
-  "compilerOptions": { "noEmit": false, "emitDeclarationOnly": true }
+  "compilerOptions": { "noEmit": false, "emitDeclarationOnly": true },
+  "exclude": ["src/**/*.test.ts", "src/__tests__/**"]
 }
