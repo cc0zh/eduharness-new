@@ -1,0 +1,159 @@
+import type { LessonState, PlanGraph } from "./check-state.js";
+import { toolNames } from "./tools.js";
+import type { LessonPhase } from "./types.js";
+
+export interface BatchCall {
+  readonly toolCallId: string;
+  readonly name: string;
+}
+
+export interface BatchContext {
+  readonly calls: readonly BatchCall[];
+  readonly currentCallId: string;
+  readonly suspendedCallId?: string;
+}
+
+export type ToolDecision =
+  | { readonly allowed: true }
+  | { readonly allowed: false; readonly message: string };
+
+export function validatePlan(plan: PlanGraph): string[] {
+  const issues: string[] = [];
+  const ids = new Set<string>();
+  if (plan.nodes.length === 0) issues.push("Plan must contain at least one node.");
+  if (!plan.nodes.some((node) => node.core))
+    issues.push("Plan must contain at least one core node.");
+  for (const node of plan.nodes) {
+    if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(node.nodeId))
+      issues.push(`Invalid nodeId '${node.nodeId}'. Use letters, digits, '_' or '-'.`);
+    if (ids.has(node.nodeId)) issues.push(`Duplicate nodeId '${node.nodeId}'.`);
+    ids.add(node.nodeId);
+  }
+
+  const edges = new Set<string>();
+  const outgoing = new Map<string, string[]>();
+  const indegree = new Map([...ids].map((id) => [id, 0]));
+  for (const edge of plan.edges) {
+    const key = `${edge.from}\0${edge.to}`;
+    if (edges.has(key)) issues.push(`Duplicate edge '${edge.from}' -> '${edge.to}'.`);
+    edges.add(key);
+    if (!ids.has(edge.from) || !ids.has(edge.to)) {
+      issues.push(`Edge '${edge.from}' -> '${edge.to}' references an unknown node.`);
+      continue;
+    }
+    outgoing.set(edge.from, [...(outgoing.get(edge.from) ?? []), edge.to]);
+    indegree.set(edge.to, (indegree.get(edge.to) ?? 0) + 1);
+  }
+
+  const ready = [...indegree].filter(([, degree]) => degree === 0).map(([id]) => id);
+  let visited = 0;
+  for (let cursor = 0; cursor < ready.length; cursor++) {
+    const id = ready[cursor];
+    if (id === undefined) continue;
+    visited++;
+    for (const next of outgoing.get(id) ?? []) {
+      const degree = indegree.get(next);
+      if (degree === undefined) continue;
+      indegree.set(next, degree - 1);
+      if (degree === 1) ready.push(next);
+    }
+  }
+  if (visited !== ids.size)
+    issues.push("Plan contains a dependency cycle. Remove an edge to make the DAG acyclic.");
+  return issues;
+}
+
+const phaseAllow: Record<LessonPhase, readonly string[]> = {
+  probe: ["plan_init", "calc_verify", "update_board", "transition_phase"],
+  plan: ["plan_init", "calc_verify", "update_board", "transition_phase"],
+  teach: ["ask_check", "calc_verify", "update_board", "transition_phase"],
+  practice: ["pose_problem", "ask_check", "calc_verify", "update_board", "transition_phase"],
+};
+
+function batchDenial(context: string): ToolDecision {
+  return {
+    allowed: false,
+    message: `Invalid batch context: ${context}. Rebuild the pending tool-call batch before continuing.`,
+  };
+}
+
+export function decideToolCall(
+  state: LessonState,
+  toolName: string,
+  batchContext: BatchContext,
+): ToolDecision {
+  if (!toolNames.includes(toolName as (typeof toolNames)[number]))
+    return {
+      allowed: false,
+      message: `Unknown tool '${toolName}'. Available tools: ${toolNames.join(", ")}. Call one of these tools instead.`,
+    };
+
+  const currentIndex = batchContext.calls.findIndex(
+    (call) => call.toolCallId === batchContext.currentCallId,
+  );
+  if (currentIndex < 0)
+    return batchDenial(`current call '${batchContext.currentCallId}' is not present`);
+  if (batchContext.calls[currentIndex]?.name !== toolName)
+    return batchDenial(`current call '${batchContext.currentCallId}' does not match '${toolName}'`);
+  if (batchContext.suspendedCallId) {
+    const suspendedIndex = batchContext.calls.findIndex(
+      (call) => call.toolCallId === batchContext.suspendedCallId,
+    );
+    if (suspendedIndex < 0)
+      return batchDenial(`suspended call '${batchContext.suspendedCallId}' is not present`);
+    if (currentIndex > suspendedIndex)
+      return {
+        allowed: false,
+        message: `The batch is suspended by call '${batchContext.suspendedCallId}'. Resume only after the learner responds; do not call '${toolName}' now.`,
+      };
+  }
+
+  if (!phaseAllow[state.phase].includes(toolName)) {
+    const next =
+      state.phase === "probe"
+        ? `call plan_init with a valid DAG and transition_phase('teach')`
+        : state.phase === "plan"
+          ? `call transition_phase('teach')`
+          : state.phase === "teach"
+            ? `complete an ask_check answer-and-judge loop, then transition_phase('practice')`
+            : `continue with pose_problem, ask_check, calc_verify, or update_board`;
+    return {
+      allowed: false,
+      message: `Current phase is '${state.phase}'. To use ${toolName}, ${next}.`,
+    };
+  }
+  return { allowed: true };
+}
+
+const nextPhases: Record<LessonPhase, readonly LessonPhase[]> = {
+  probe: ["plan", "teach"],
+  plan: ["teach"],
+  teach: ["practice"],
+  practice: [],
+};
+
+export function transitionPhase(
+  state: LessonState,
+  phase: LessonPhase,
+): { state: LessonState; issues: string[] } {
+  const issues: string[] = [];
+  if (phase === state.phase) return { state, issues };
+  if (!nextPhases[state.phase].includes(phase))
+    issues.push(
+      `Cannot transition from '${state.phase}' to '${phase}'. Move forward through the lesson phases.`,
+    );
+  if (phase === "teach" && (!state.plan || validatePlan(state.plan).length > 0))
+    issues.push(
+      "Before teach, call plan_init with a non-empty acyclic DAG of unique nodeIds and edges.",
+    );
+  if (
+    phase === "practice" &&
+    (state.phase !== "teach" ||
+      state.suspended !== undefined ||
+      !state.plan?.nodes.some((node) => node.core && state.completedChecks.includes(node.nodeId)))
+  )
+    issues.push(
+      "Before practice, finish any suspended task and complete an ask_check answer-and-judge loop for at least one core nodeId in teach.",
+    );
+  return { state: issues.length > 0 ? state : { ...state, phase }, issues };
+}

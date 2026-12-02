@@ -66,6 +66,8 @@ export type NativeMessage =
       content:
         | string
         | ({ type: "text"; text: string } | Extract<ContentBlock, { type: "image" }>)[];
+      thought?: string;
+      confidence?: number;
     })
   | (MessageBase & {
       role: "assistant";
