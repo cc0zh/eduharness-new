@@ -34,7 +34,7 @@ jobs:
         with:
           node-version: 24.20.0
       - run: git fetch origin main
-      - run: node --test scripts/diff-policy-audit.selftest.mjs
+      - run: node --test scripts/diff-policy-audit.selftest.mjs scripts/diff-policy-audit.cli.test.mjs
       - run: |
           if git cat-file -e origin/main:scripts/diff-policy-audit.mjs; then
             git show origin/main:scripts/diff-policy-audit.mjs > "$RUNNER_TEMP/diff-policy-audit-base.mjs"

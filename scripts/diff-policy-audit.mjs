@@ -119,7 +119,7 @@ function addedLinesFromPatch(patch) {
       path = undefined;
       inHunk = false;
     } else if (!inHunk && line.startsWith('+++ ')) {
-      const headerPath = decodePatchPath(line.slice(4));
+      const headerPath = decodePatchPath(line.slice(4).split('\t', 1)[0]);
       path = headerPath === '/dev/null' ? undefined : headerPath.replace(/^b\//, '');
     } else if (line.startsWith('@@ ')) {
       inHunk = true;
