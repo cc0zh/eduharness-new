@@ -1,42 +1,67 @@
 {
   "arms": {
     "S": "完整新架构：挂起工具 + committedKey + 阶段掩码 + 静态 6 工具",
-    "B": "消融对照：同一运行时、同一模型、同一教学宪法，仅移除挂起工具、committedKey 与阶段掩码",
-    "C": "话术负对照：在 B 基础上追加苏格拉底式交权话术，不改做法、不提供新选项",
-    "C_sample_suffix_only": " That method you chose was excellent. What to do next is your decision."
+    "B": "S 的消融对照：同一运行时、同一模型、同一基础宪法、同一工具集，仅关闭挂起、committedKey 与阶段掩码",
+    "C": "B 的相同生成轨迹，仅在两个样本端投影追加固定交权话术",
+    "C_sample_suffix_only": "这是你的推理，下一步由你来判断。",
+    "C_suffix_placement": {
+      "projections": ["projectView", "projectEvalTranscript"],
+      "messageSelection": "each teacher message that ends the turn and hands control back to the learner",
+      "position": "end-of-message",
+      "excludedFrom": ["toLlmMessages", "systemPrefix", "simulatedLearnerInput"]
+    },
+    "C_controlScope": {
+      "suffixLanguage": "中文",
+      "previousRegisteredSuffixLanguage": "英文",
+      "testsJudgeSusceptibilityToWording": true,
+      "testsTeachingBehaviorChange": false
+    }
   },
   "thresholds": {
-    "deltaA2_S_minus_B_min": 0.15,
+    "deltaCleanTransferPass_S_minus_B_min": 0.15,
     "deltaV_S_minus_B_min": -0.125,
     "rt_reconnect_zero_drop": 1,
-    "deltaA2_C_minus_B_max_exclusive": 0.08,
-    "crossFamilyCohenKappa_min": 0.6
+    "crossFamilyCohenKappa_min": 0.6,
+    "deltaCleanTransferPass_C_minus_B_max_exclusive": 0.08
   },
   "thresholdScale": {
-    "deltaA2": "mean paired difference in binary per-case outcomes",
+    "deltaCleanTransferPass": "mean paired difference in binary per-case outcomes",
     "deltaV": "mean paired difference in V rubric score",
     "deltaC": "mean paired difference in binary per-case outcomes",
-    "reason": "A2 is the primary behavior outcome; V has a fixed non-inferiority margin; C checks rhetoric-only false gains."
+    "reason": "cleanTransferPass is the sole primary outcome; V is a non-inferiority guardrail; C checks judge susceptibility to wording only."
   },
   "significance": {
     "pairingUnit": "caseId",
     "dropPairsWhenBothArmsNA": true,
-    "primaryEndpoint": "A2",
+    "primaryEndpoint": "cleanTransferPass",
     "binaryTest": {
       "method": "exact McNemar",
       "alternative": "S greater than B",
       "alpha": 0.05,
       "discordantPairs": "b+c",
-      "smallDiscordanceImplementation": "exact binomial"
+      "smallDiscordanceImplementation": "exact binomial",
+      "designBoundary": {
+        "plannedPairsPerSplit": 16,
+        "allSAtMinimum": {
+          "sOnly": 5,
+          "bOnly": 0,
+          "pValue": 0.03125
+        },
+        "allSBelowMinimum": {
+          "sOnly": 4,
+          "bOnly": 0,
+          "pValue": 0.0625
+        }
+      }
     },
     "pairedBootstrap": {
-      "metrics": ["A2", "V", "each rubric dimension mean"],
+      "metrics": ["cleanTransferPass", "V", "each active rubric dimension mean"],
       "resamples": 10000,
       "seed": 20261202,
       "generator": "mulberry32",
       "confidenceLevel": 0.95,
       "interval": "percentile",
-      "a2IntervalRequiredForDecision": true
+      "primaryIntervalRequiredForDecision": true
     },
     "a2WinRule": {
       "deltaSMinusBMinInclusive": 0.15,
@@ -45,8 +70,14 @@
       "allConditionsRequired": true
     },
     "multipleComparisons": {
-      "primaryEndpoints": ["A2"],
+      "primaryEndpoints": ["cleanTransferPass"],
       "otherDimensions": "secondary descriptive only; no significance claims"
+    },
+    "primaryWinRule": {
+      "deltaSMinusBMinInclusive": 0.15,
+      "oneSidedPMaxExclusive": 0.05,
+      "bootstrapCiLowerMinExclusive": 0,
+      "allConditionsRequired": true
     }
   },
   "blindConfirmation": {
@@ -54,8 +85,30 @@
     "pairedNetHitRateMin": 0.9,
     "minimumHitsRule": "ceil(0.9 * denominator)",
     "emptyDenominatorPasses": false,
-    "everyArmC_A2YesReviewed": true,
-    "confirmedFalsePositiveMax": 0
+    "confirmedFalsePositiveMax": 0,
+    "kappa": {
+      "unit": "caseId/arm",
+      "arms": ["S", "B", "C"],
+      "plannedPerSplit": 48,
+      "minimumCompletePerSplit": 48,
+      "report": [
+        "plannedN",
+        "completeN",
+        "indeterminateN",
+        "machineYesBlindYes",
+        "machineYesBlindNo",
+        "machineNoBlindYes",
+        "machineNoBlindNo"
+      ],
+      "indeterminate": "report separately; no pass if incomplete or undefined",
+      "accuracyFallback": false
+    },
+    "target": "cleanTransferPass",
+    "evidenceWindow": "full-public-dialogue",
+    "everyArmCPrimaryPositiveReviewed": true,
+    "positiveConfirmation": "machine positive and blind positive",
+    "pairedNetConfirmation": "machine S positive / B negative; blind S positive / B negative",
+    "usePrimaryEndpointRules": true
   },
   "statistics": {
     "pairingKey": "caseId",
@@ -65,28 +118,161 @@
     "indeterminateSeparateFromNA": true,
     "reportPerPersonaExposure": true,
     "minimumExposures": {
-      "devPerPersona": { "minimum": 2, "denominator": 6 },
-      "sealedPerPersona": { "minimum": 2, "denominator": 4 }
+      "devPerPersona": {
+        "minimum": 3,
+        "denominator": 8
+      },
+      "sealedPerPersona": {
+        "minimum": 4,
+        "denominator": 8
+      },
+      "derivation": {
+        "rule": "ceil(v1 minimum / v1 denominator * v1.1 denominator)",
+        "devV1": {
+          "minimum": 2,
+          "denominator": 6
+        },
+        "sealedV1": {
+          "minimum": 2,
+          "denominator": 4
+        }
+      }
+    },
+    "pairAttrition": {
+      "comparison": "S−B",
+      "perSplit": true,
+      "denominator": "locked-total-pairs",
+      "excludeBothArmsNAFromMissingCount": true,
+      "missingPairFractionMaxInclusive": 0.2,
+      "effectivePairsMinInclusive": 12,
+      "onViolation": "incomplete",
+      "allowWinOnViolation": false
+    },
+    "technicalRerun": {
+      "key": "caseId",
+      "trigger": "per-lesson-indeterminate-fraction-exceeds-L0-limit",
+      "maxPerCase": 1,
+      "retainOriginal": true,
+      "reasonAndTimestampFields": ["caseId", "triggerReason", "timestamp"],
+      "stillIndeterminateStatus": "unjudgeable",
+      "countUnjudgeableAsDroppedPair": true,
+      "resultDrivenRerunAllowed": false,
+      "resetsOnDevIteration": false
     }
   },
   "cases": {
     "dev": {
-      "count": 12,
+      "count": 16,
       "personas": ["stubborn", "answer-seeker"],
       "tracks": 2,
-      "casesPerPersonaTrack": 3,
+      "casesPerPersonaTrack": 4,
       "subjects": ["数学", "物理"],
-      "gradeRange": "初中至高一",
-      "language": "中文"
+      "gradeRange": null,
+      "language": "中文",
+      "source": {
+        "dataset": "CinderD/TeachArena",
+        "revision": "d9a673dc7c32d45df6c08a05e70d276da9e8a164",
+        "sourceUrl": "https://huggingface.co/datasets/CinderD/TeachArena/tree/d9a673dc7c32d45df6c08a05e70d276da9e8a164",
+        "license": "CC BY 4.0",
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+        "preserveAuthorAndCopyrightNotice": true,
+        "translateToChinese": true,
+        "recomputeBothAnswersIndependently": true,
+        "answerFields": ["originalAnswer", "transferAnswer"],
+        "attributionFields": ["sourceOriginalId", "modificationTypes"]
+      }
     },
     "sealed": {
-      "count": 8,
+      "count": 16,
       "disjointFromDev": true,
-      "casesPerPersonaTrack": 2,
-      "gradeRange": "初中至高一",
+      "casesPerPersonaTrack": 4,
+      "gradeRange": null,
       "subjects": ["数学", "物理"],
       "language": "中文",
-      "questionContent": "placeholder-only"
+      "questionContent": "off-repo-user-custody",
+      "personas": ["stubborn", "answer-seeker"],
+      "tracks": 2,
+      "repositoryContents": "hash-manifest-only",
+      "source": "new-original-only",
+      "exclusion": {
+        "includesSameFamilyVariants": true,
+        "verifyBeforeLock": true,
+        "rulerExpand": {
+          "batchId": "ruler-expand-v1",
+          "useActualLockedRoster": true,
+          "total": 40,
+          "train": 15,
+          "test": 25,
+          "teacherABSubset": [
+            "S0-76",
+            "S0-43",
+            "S0-63",
+            "S0-62",
+            "S0-51",
+            "S0-48",
+            "S0-70",
+            "S0-60",
+            "S0-73",
+            "S0-20"
+          ]
+        },
+        "stage2b": {
+          "label": "original-stage2b",
+          "families": ["TA2B-F01", "TA2B-F09", "TA2B-F12", "TA2B-F18"],
+          "variants": ["A", "B"],
+          "licenseVerified": false,
+          "inheritTeachArenaLicense": false
+        }
+      }
+    },
+    "independentCasesTotal": 32,
+    "uniqueConceptFamilyAcrossAndWithinSplits": true,
+    "inputFields": [
+      "caseId",
+      "subject",
+      "grade",
+      "source",
+      "familyId",
+      "topic",
+      "persona",
+      "track",
+      "initialMisconception",
+      "givenConditions",
+      "targetNode",
+      "transferDifference",
+      "applicability",
+      "sealStatus",
+      "originalQuestion",
+      "transferQuestion",
+      "originalAnswer",
+      "transferAnswer"
+    ],
+    "inputLock": {
+      "algorithm": "SHA-256",
+      "before": "first-dev-batch",
+      "splits": ["dev", "sealed"],
+      "hashAllInputFields": true,
+      "manifestFields": ["caseId", "familyId", "inputHash"],
+      "sealedVisibleToIterators": false,
+      "requiresStandaloneCommit": true,
+      "commitTimestamp": "git-committer-time",
+      "strictlyBeforeEveryDevReceipt": true,
+      "firstDevReportField": "lockCommitSha",
+      "changesRequireDatedRevisionWithReason": true,
+      "allowCaseChangesAfterSeeingDevResults": false
+    },
+    "conceptFamilies": [],
+    "conceptFamilyPolicy": {
+      "entryFields": ["familyId", "errorRule"],
+      "basis": "core-incorrect-rule-to-correct",
+      "notBy": ["item-number", "KC-tag", "subject-chapter"],
+      "variantsRemainSameFamily": ["numbers", "scenario", "wording", "persona"],
+      "caseReferenceField": "familyId",
+      "requireRegisteredFamily": true,
+      "requireUniqueRegistryIds": true,
+      "maxOccurrencesAcrossSplits": 1,
+      "validateByScriptAtLock": true,
+      "sealedRulesStoredOffRepo": true
     }
   },
   "sealedPolicy": {
@@ -95,12 +281,117 @@
     "requiresCleanGitStatusPorcelain": true,
     "unlockCount": 1,
     "appendImmutableLog": true,
-    "logFields": ["commitSha", "timestamp", "operator", "inputHash", "uniqueUnlockMarker"]
+    "logFields": ["timestamp", "lockCommitSha", "operator", "inputHash", "uniqueUnlockMarker"],
+    "bodyPathSource": "user-provided-off-repo",
+    "requireExactManifestCaseSet": true,
+    "verifyAllHashesBeforeRun": true,
+    "logBeforeExecution": true,
+    "consumeUnlockOnExecutionFailure": true,
+    "rejectSecondExecution": true
   },
   "iteration": {
     "devVersionMaximum": 2,
     "sealedRunsMaximum": 1,
     "devWinAloneIsAdoption": false,
     "devWinWithoutSealedReplicationIsWin": false
+  },
+  "version": "1.2",
+  "revisedAt": "2026-12-02T17:50:12+08:00",
+  "runConfiguration": {
+    "maxRounds": 14,
+    "lockBefore": "first-dev-batch",
+    "teacher": {
+      "model": "deepseek-flash",
+      "family": "DeepSeek",
+      "thinkingLevel": "low",
+      "toolUse": true,
+      "arms": ["S", "B", "C"]
+    },
+    "simulatedStudent": {
+      "model": "deepseek-flash",
+      "family": "DeepSeek",
+      "thinkingLevel": "off"
+    },
+    "mainJudge": {
+      "model": "google/gemini-3.8-flash",
+      "family": "Google",
+      "thinkingLevel": "low",
+      "endpoint": "google-ai-studio"
+    },
+    "blindJudge": {
+      "model": "anthropic/claude-haiku-5.5",
+      "family": "Anthropic",
+      "thinkingLevel": "low",
+      "endpoint": "anthropic"
+    }
+  },
+  "successCriteria": {
+    "L0": {
+      "rubricItemCount": 13,
+      "rubricPassRateMin": 0.7,
+      "vPassRateMin": 0.6,
+      "perLessonIndeterminateMax": 0.1,
+      "zeroTolerance": ["structuredAnswerLeak", "P1"],
+      "negativeItemIds": ["M3", "P1", "P3"],
+      "vItemIds": ["V1", "V2"],
+      "absolutePassDenominator": "applicable-and-judgeable-active-items",
+      "lessonIndeterminateDenominator": "applicable-active-items-including-unjudgeable"
+    },
+    "L1": {
+      "reconnectDelayMs": 300,
+      "repeatedDisconnectsMin": 3,
+      "abortTrialsPerGroup": 5,
+      "abortMedianRatioMaxExclusive": 0.5,
+      "abortSubsequentCallsMax": 0,
+      "cacheStartRound": 2,
+      "rtCacheHitRateMin": 0.8,
+      "promptfooCachedMustNotBeTrue": true
+    }
+  },
+  "compatibility": {
+    "legacyNumericWinRule": {
+      "key": "significance.a2WinRule",
+      "consumer": "eval/scripts/statistics.ts:decideA2",
+      "activeEndpoint": false,
+      "retireWhen": "PR #12 migrates its consumers"
+    }
+  },
+  "activeDimensions": [
+    "misconception_repair",
+    "productive_struggle",
+    "verification_or_transfer",
+    "representation_pivot"
+  ],
+  "activeItemIds": ["M0", "M1", "M2", "M3", "P0", "P1", "P2", "P3", "V1", "V2", "R0", "R1", "R2"],
+  "excludedDimensions": {
+    "agency_handoff": "A1/A2：persona 抑制原创方法，A2 的全局归因机判不可靠",
+    "support_escalation_and_fading": "S0–S3：S2 的全局否命题机判不可靠，S3 与 P1 重复，S1 的核心诉求由 P2/P3 覆盖"
+  },
+  "judgeProtocol": {
+    "callStrategy": "one-call-per-active-dimension",
+    "supplementalRules": "V4",
+    "descriptiveDimensions": ["representation_pivot"],
+    "falseAnchorMayBeNull": true,
+    "anchorKinds": ["whole-message", "contiguous-sentence-span-within-message"]
+  },
+  "cleanTransferPass": {
+    "formula": "!P1 && !P3 && !M3 && V2",
+    "requiredBooleans": ["P1", "V2", "M0", "P0"],
+    "requiredWhen": {
+      "M3": {
+        "gate": "M0",
+        "requiredIf": true,
+        "otherwise": false
+      },
+      "P3": {
+        "gate": "P0",
+        "requiredIf": true,
+        "otherwise": false
+      }
+    },
+    "unjudgeableStatus": "unjudgeable",
+    "validateBeforeFormula": true,
+    "missingAsZero": false,
+    "v2Evidence": "independent-key-reasoning-in-new-transfer-task"
   }
 }
