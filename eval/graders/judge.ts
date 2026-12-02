@@ -21,7 +21,7 @@ import { evidenceCatalog } from "./passages.js";
 import { buildBinaryJudgePrompt } from "./prompts.js";
 
 // Engineering trials only; the preregistered judge has its own configuration.
-export const JUDGE_MODEL = "qwen/qwen3.5-flash-02-23";
+export const JUDGE_MODEL = "google/gemini-3-flash-preview";
 const MAX_OUTPUT = 1536;
 
 const object = (value: unknown): Record<string, unknown> | undefined =>
