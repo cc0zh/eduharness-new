@@ -25,10 +25,24 @@ const dialogue = (record, fresh) =>
         text: m.text,
       }))
     : record.dialogue;
-const transferId = (record, turns, fresh) =>
-  fresh
-    ? Number(turns.at(-2)?.id)
-    : Number(record.transfers?.[0]?.questionId ?? Number.POSITIVE_INFINITY);
+function transferIds(record, turns, fresh) {
+  if (!fresh) {
+    return {
+      questionId: Number(record.transfers?.[0]?.questionId ?? Number.POSITIVE_INFINITY),
+      answerId: record.transfers?.[0]?.answerId ?? null,
+    };
+  }
+  if (record.lesson.stop !== "transfer_answered")
+    return { questionId: Number.POSITIVE_INFINITY, answerId: null };
+
+  const answerIndex = turns.findLastIndex((message) => message.role === "学生");
+  const answer = turns[answerIndex];
+  const question = turns.slice(0, answerIndex).findLast((message) => message.role === "老师");
+  return {
+    questionId: Number(question?.id ?? Number.POSITIVE_INFINITY),
+    answerId: answer?.id ?? null,
+  };
+}
 const allText = (turns) => turns.map((m) => m.text).join("\n");
 const teacherTurns = (turns) => turns.filter((m) => m.role === "老师");
 const metrics = (records, fresh) => {
@@ -55,15 +69,24 @@ const metrics = (records, fresh) => {
 };
 const detail = (record, fresh) => {
   const turns = dialogue(record, fresh);
-  const transfer = transferId(record, turns, fresh);
-  const learners = turns.filter((m) => m.role === "学生" && Number(m.id) < transfer);
+  const transfer = transferIds(record, turns, fresh);
+  const learners = turns.filter((m) => m.role === "学生" && Number(m.id) < transfer.questionId);
   const stages = fresh ? (record.lesson.stages ?? []) : (record.stages ?? []);
+  const runtimeTransferFlag = fresh
+    ? record.lesson.stop === "transfer_answered"
+    : record.transferAnswered === true;
+  const answerMessagePresent =
+    transfer.answerId !== null &&
+    turns.some(
+      (message) => message.role === "学生" && String(message.id) === String(transfer.answerId),
+    );
   const failed = fresh
     ? (record.lesson.rejectedTools ?? { ask_check: 0, pose_problem: 0 })
     : (record.failedToolCalls ?? {});
   return {
     caseId: record.caseId,
-    transferTeacherId: transfer,
+    transferQuestionId: transfer.questionId,
+    transferAnswerId: transfer.answerId,
     preTransferLearnerTurns: learners.map(({ id, text }) => ({
       id,
       excerpt: Array.from(text).slice(0, 240).join(""),
@@ -71,8 +94,11 @@ const detail = (record, fresh) => {
     stages,
     allFourStages: ["probe", "plan", "teach", "practice"].every((stage) => stages.includes(stage)),
     stop: fresh ? record.lesson.stop : record.stop,
-    transferSubmitted: fresh ? record.lesson.stop === "transfer_answered" : record.transferAnswered,
+    runtimeTransferFlag,
+    answerMessagePresent,
+    transferSubmitted: runtimeTransferFlag && answerMessagePresent,
     rounds: fresh ? record.lesson.rounds : record.rounds,
+    lastMessage: turns.at(-1) ? { id: turns.at(-1).id, role: turns.at(-1).role } : null,
     rejectedTools: failed,
     costUsd: record.cost?.reportedUsd,
   };
