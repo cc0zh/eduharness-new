@@ -70,32 +70,28 @@ export function observeProgress(db: DatabaseSync, sessionId: string, round: Obse
       AND json_extract(payload_json, '$.toolName') IN ('transition_phase', 'pose_problem')
       AND json_extract(payload_json, '$.isError') = 0 ORDER BY seq`)
     .all(sessionId, round.runId);
-  const calls = new Map<string, Record<string, unknown>>();
+  const calls = new Map<string, Extract<Assistant["content"][number], { type: "toolCall" }>>();
   for (const { message } of assistants(db, sessionId, round.runId)) {
     if (message.stopReason === "aborted" || message.stopReason === "error") continue;
     for (const block of message.content) {
-      if (block.type === "toolCall") calls.set(block.id, block.arguments);
+      if (block.type === "toolCall") calls.set(block.id, block);
     }
   }
   let phaseAfter = round.phaseBefore;
-  let transferPosted = false;
+  let hasTransfer = false;
   const phaseTransitions: LessonPhase[] = [];
   for (const { id, name } of applied) {
-    const args = calls.get(String(id));
-    if (!args) continue;
-    if (name === "pose_problem") {
-      if (
-        phaseAfter === "practice" &&
-        typeof args.transferContext === "string" &&
-        args.transferContext.trim()
-      )
-        transferPosted = true;
-    } else if (args.phase !== phaseAfter) {
-      phaseAfter = args.phase as LessonPhase;
+    const block = calls.get(String(id));
+    if (!block) continue;
+    if (name === "pose_problem" && visibleToolText(block)?.trim()) hasTransfer = true;
+    if (name === "transition_phase" && block.arguments.phase !== phaseAfter) {
+      phaseAfter = block.arguments.phase as LessonPhase;
       phaseTransitions.push(phaseAfter);
     }
   }
-  return { phaseAfter, phaseTransitions, transferPosted };
+  // A normal learner reply observes the whole round and its settled phase, not
+  // the ordering of individual tool calls. Earlier rounds cannot supply this problem.
+  return { phaseAfter, phaseTransitions, transferPosted: phaseAfter === "practice" && hasTransfer };
 }
 
 export function suspensionEvidence(

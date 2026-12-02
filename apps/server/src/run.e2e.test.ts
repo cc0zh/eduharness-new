@@ -23,6 +23,8 @@ import { afterEach, expect, it } from "vitest";
 import { type LessonState, staticTools } from "../../../packages/core/src/index.js";
 import { createApp } from "./app.js";
 import { openDatabase } from "./database.js";
+import { observeProgress } from "./live-evidence.js";
+import { buildTeacherConfig } from "./teacher/index.js";
 
 const sentinel = "private-answer-and-secret-3d34-a\u0308";
 const model: Model<Api> = {
@@ -119,7 +121,7 @@ type Script = (
 
 async function fixture(
   scripts: Script[],
-  options: { retryFirst?: boolean; judgeIncorrect?: boolean } = {},
+  options: { retryFirst?: boolean; judgeIncorrect?: boolean; arm?: "B" | "C" } = {},
 ) {
   const requests: TranscriptContext[] = [];
   const streamFn: StreamFn = async (requested, context, hooks) => {
@@ -165,15 +167,18 @@ async function fixture(
     model,
     streamFn,
     judgeAnswer: options.judgeIncorrect ? () => false : undefined,
-    teacher: (arm) => ({
-      arm,
-      systemPrefix: "Teach clearly.",
-      dynamicTail: (state) => `Tail phase: ${(state as LessonState).phase}`,
-      tools: staticTools,
-      maskEnabled: true,
-      suspensionEnabled: true,
-      committedKeyEnabled: true,
-    }),
+    teacher: (arm) =>
+      arm === "S"
+        ? {
+            arm,
+            systemPrefix: "Teach clearly.",
+            dynamicTail: (state) => `Tail phase: ${(state as LessonState).phase}`,
+            tools: staticTools,
+            maskEnabled: true,
+            suspensionEnabled: true,
+            committedKeyEnabled: true,
+          }
+        : buildTeacherConfig(arm),
   });
   const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
   dispose.push(async () => {
@@ -185,7 +190,11 @@ async function fixture(
   });
   await once(server, "listening");
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/sessions`;
-  const created = await fetch(base, { method: "POST", signal: AbortSignal.timeout(4000) });
+  const created = await fetch(base, {
+    method: "POST",
+    body: options.arm && JSON.stringify({ arm: options.arm }),
+    signal: AbortSignal.timeout(4000),
+  });
   expect(created.status).toBe(201);
   const { sessionId } = (await created.json()) as { sessionId: string };
   const url = `${base}/${sessionId}`;
@@ -508,6 +517,103 @@ it("stops after a question even when earlier tools didn't terminate, and preserv
   ).toMatchObject({ event: "awaiting_input", data: { toolCallId: "another-check" } });
   expect(readKey()).toEqual({ bytes, pending: "another-check" });
 });
+
+it.each(["B", "C"] as const)(
+  "%s requires a real learner turn after posting a core check",
+  async (arm) => {
+    const transfer = (id: string) =>
+      call("pose_problem", id, {
+        nodeId: "core",
+        transferContext: "Compare two recipes.",
+        rubric: "Compare the ratios.",
+      });
+    const f = await fixture(
+      [
+        (reply) => reply.finish({ calls: [call("transition_phase", "plan", { phase: "plan" })] }),
+        (reply) =>
+          reply.finish({
+            calls: [
+              call("plan_init", "dag", {
+                nodes: [{ nodeId: "core", objective: "Compare ratios", core: true }],
+                edges: [],
+              }),
+            ],
+          }),
+        (reply) => reply.finish({ calls: [call("transition_phase", "teach", { phase: "teach" })] }),
+        (reply) =>
+          reply.finish({
+            calls: [
+              call("ask_check", "check", {
+                nodeId: "core",
+                questionType: "retrieval",
+                stem: "Which ratio is larger?",
+                misconceptionTargets: [],
+              }),
+              call("transition_phase", "same-batch", { phase: "practice" }),
+            ],
+          }),
+        (reply) =>
+          reply.finish({
+            calls: [
+              call("transition_phase", "same-turn", { phase: "practice" }),
+              transfer("too-early"),
+            ],
+          }),
+        (reply) => {
+          reply.text("Your turn.");
+          reply.finish();
+        },
+        (reply) => reply.finish({ calls: [transfer("at-handoff")] }),
+        (reply) =>
+          reply.finish({
+            calls: [
+              call("transition_phase", "after-turn", { phase: "practice", checkPassed: false }),
+            ],
+          }),
+        (reply) => reply.finish(),
+      ],
+      { arm },
+    );
+    expect((await f.post("/turns", { text: "Teach ratios" })).status).toBe(202);
+    const before = await (await readStream(await f.get("/stream"))).all();
+    const errors = (frames: Frame[]) =>
+      frames.flatMap(({ event, data }) =>
+        event === "tool_end" && data.toolName === "transition_phase"
+          ? [[data.toolCallId, data.isError]]
+          : [],
+      );
+    expect(errors(before)).toEqual([
+      ["plan", false],
+      ["teach", false],
+      ["same-batch", true],
+      ["same-turn", true],
+    ]);
+    expect(before.at(-1)?.event).toBe("run_end");
+    expect(await (await f.get("/view")).json()).toMatchObject({ phase: "teach" });
+    expect(
+      observeProgress(f.database, f.sessionId, {
+        number: 1,
+        runId: String(before.at(-1)?.data.runId),
+        phaseBefore: "probe",
+      }).transferPosted,
+    ).toBe(false);
+
+    expect((await f.post("/turns", { text: "I don't know yet." })).status).toBe(202);
+    const after = await (
+      await readStream(await f.get(`/stream?afterSeq=${before.at(-1)?.seq}`))
+    ).all();
+    expect(errors(after)).toEqual([["after-turn", false]]);
+    expect(after.at(-1)?.event).toBe("run_end");
+    expect(await (await f.get("/view")).json()).toMatchObject({ phase: "practice" });
+    expect(
+      observeProgress(f.database, f.sessionId, {
+        number: 2,
+        runId: String(after.at(-1)?.data.runId),
+        phaseBefore: "teach",
+      }).transferPosted,
+    ).toBe(true);
+  },
+);
 
 it("prints sequence-ordered L1 evidence, aggregates round-two tokens, and never emits the sentinel", async () => {
   const f = await fixture(

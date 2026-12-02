@@ -171,7 +171,7 @@ export function transitionPhase(
       issues.push(
         passed
           ? "Before practice, finish any suspended task and complete an ask_check answer-and-judge loop for at least one core nodeId in teach."
-          : "Before practice, post an ask_check for at least one core nodeId in teach.",
+          : "Before practice, post an ask_check for a core nodeId in teach and wait for the learner's next message.",
       );
   }
   return { state: issues.length > 0 ? state : { ...state, phase }, issues };
