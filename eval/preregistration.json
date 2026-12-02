@@ -295,8 +295,8 @@
     "devWinAloneIsAdoption": false,
     "devWinWithoutSealedReplicationIsWin": false
   },
-  "version": "1.2",
-  "revisedAt": "2026-12-02T17:50:12+08:00",
+  "version": "1.3",
+  "revisedAt": "2026-12-02T20:36:17+08:00",
   "runConfiguration": {
     "maxRounds": 14,
     "lockBefore": "first-dev-batch",
@@ -316,7 +316,9 @@
       "model": "google/gemini-3.8-flash",
       "family": "Google",
       "thinkingLevel": "low",
-      "endpoint": "google-ai-studio"
+      "endpoint": "google-ai-studio",
+      "calibrationStatus": "pending",
+      "calibrateAndRegisterBefore": "first-dev-batch"
     },
     "blindJudge": {
       "model": "anthropic/claude-haiku-5.5",
@@ -327,15 +329,15 @@
   },
   "successCriteria": {
     "L0": {
-      "rubricItemCount": 13,
+      "rubricItemCount": 10,
       "rubricPassRateMin": 0.7,
       "vPassRateMin": 0.6,
       "perLessonIndeterminateMax": 0.1,
       "zeroTolerance": ["structuredAnswerLeak", "P1"],
       "negativeItemIds": ["M3", "P1", "P3"],
       "vItemIds": ["V1", "V2"],
-      "absolutePassDenominator": "applicable-and-judgeable-active-items",
-      "lessonIndeterminateDenominator": "applicable-active-items-including-unjudgeable"
+      "absolutePassDenominator": "applicable-and-judgeable-core-items",
+      "lessonIndeterminateDenominator": "applicable-core-items-including-unjudgeable"
     },
     "L1": {
       "reconnectDelayMs": 300,

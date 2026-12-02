@@ -9,7 +9,7 @@ import type {
 import { deepSeek, loadDeepSeekKey } from "../apps/server/src/deepseek.js";
 import { LiveBudget } from "../apps/server/src/live-budget.js";
 import { type Judgements, unavailable } from "./graders/anchors.js";
-import { createJudge, JUDGE_MODEL } from "./graders/judge.js";
+import { createJudge } from "./graders/judge.js";
 import { assertPublic, runLesson } from "./lesson.js";
 import { preregistration } from "./preregistration.js";
 import { cleanTransferPass } from "./scripts/statistics.js";
@@ -138,7 +138,7 @@ export default class LessonProvider implements ApiProvider {
       caseId,
       persona,
       lesson,
-      judgeModel: JUDGE_MODEL,
+      judgeModel: judge.model.id,
       judgements,
       transferV2,
       cleanTransferPass: cleanTransferPass(judgements, transferV2),
@@ -148,14 +148,14 @@ export default class LessonProvider implements ApiProvider {
     });
     writeFileSync(
       join(directory, "cost.json"),
-      `${JSON.stringify({ label: TRIAL, judgeModel: JUDGE_MODEL, regrade: Boolean(source), ...budget.report() }, null, 2)}\n`,
+      `${JSON.stringify({ label: TRIAL, judgeModel: judge.model.id, regrade: Boolean(source), ...budget.report() }, null, 2)}\n`,
     );
 
     const output = [
       TRIAL,
       `Lesson: ${lesson.stop} (${lesson.rounds} rounds)`,
       LIMITATION,
-      `Judge: ${JUDGE_MODEL} / rubric ${preregistration.version}`,
+      `Judge: ${judge.model.id} / rubric ${preregistration.version}`,
       `cleanTransferPass: ${result.cleanTransferPass.status}${result.cleanTransferPass.missing.length ? ` (${result.cleanTransferPass.missing.join(", ")})` : ""}`,
       ...lesson.transcript.map(
         (message) => `## ${citationId(message)} ${message.role}\n\n${message.text}`,

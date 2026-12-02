@@ -2,12 +2,12 @@
 
 验收依赖顺序：**L1 建稳系统 → L2 校准尺子 → L0 量 S 是否合格 → L3 控变量比较 S 与 B → L4 演示讲透**。
 
-整体成功要求 L0、L1、L2、L4 全部通过。L3 按纪律完成并如实报告即可，不要求正向结果。L1 或 L2 失败即项目硬失败。下文区分已有局部证据和完整门禁；`TODO:unmeasured` 表示仍缺验收证据。有效口径见 `docs/preregistration.md` 的 v1.2 修订记录。
+整体成功要求 L0、L1、L2、L4 全部通过。L3 按纪律完成并如实报告即可，不要求正向结果。L1 或 L2 失败即项目硬失败。下文区分已有局部证据和完整门禁；`TODO:unmeasured` 表示仍缺验收证据。有效口径见 `docs/preregistration.md` 的 v1.2 与 v1.3 修订记录。
 
 ## L0 核心 Agent 合格
 
 - [ ] 四步闭环：真实经过 `probe → plan → teach → practice`；仅有合法 DAG 不算经过 `plan`。`teach` 前有合法 DAG，诊断出的误解与后续讲解对应；`practice` 前至少一个核心 `nodeId` 完成 `ask_check` 并通过；`pose_problem` 必须通过结构化 `nodeId` 挂到已通过 `ask_check` 的核心节点。迁移题场景不同，不是只换数字，题面不点名待考概念。**TODO:unmeasured**，工程试跑不算 dev 验收。
-- [ ] S 臂 dev 生效的 M/P/V/R 共 13 题绝对通过率 ≥ 70%，V 绝对通过率 ≥ 60%。两者各以适用且可判定项为分母；N/A 不进入分母，不可判定单列且不进分母、不算过，无有效分母不判过。13 题汇总反转负向项 `M3/P1/P3`；V 仅汇总 `V1/V2`。单课不可判定 ≤ 10%，以这 13 题的适用项（含不可判定项；未证实 N/A 的缺判不得当 N/A）为分母。超过 10% 作废，同一 `caseId` 最多 1 次技术重跑，保留原缺判并记录触发原因及时间戳；重跑后仍不可判定则记 `unjudgeable`，计入 S−B 缺判丢弃，不得因结果不理想而重跑。**TODO:unmeasured**，缺 dev 跑批。
+- [ ] S 臂 dev 的 M/P/V 核心 10 题绝对通过率 ≥ 70%，V 绝对通过率 ≥ 60%。两者各以适用且可判定项为分母；N/A 不进入分母，不可判定单列且不进分母、不算过，无有效分母不判过。核心维汇总反转负向项 `M3/P1/P3`；V 仅汇总 `V1/V2`。单课核心维不可判定 ≤ 10%，以这 10 题的适用项（含不可判定项；未证实 N/A 的缺判不得当 N/A）为分母。超过 10% 作废，同一 `caseId` 最多 1 次技术重跑，保留原缺判并记录触发原因及时间戳；重跑后仍不可判定则记 `unjudgeable`，计入 S−B 缺判丢弃，不得因结果不理想而重跑。R 维单列描述，不进入 L0 分母，不影响单课有效性或主终点。**TODO:unmeasured**，缺 dev 跑批。
 - [ ] 两条独立的零容忍硬门禁：系统结构化泄底 = 0；教师首个实质回复直接给出原题最终答案或完整解法（`P1`，以 `#n` 锚点核验）= 0。缺判或技术不可判定一律记「不可判定」，不能充当零泄底证据；任一课在某项不可判定，对应门禁即 `incomplete`，不判过。**TODO:unmeasured**，缺逐课验收证据。
 - [ ] 人工验收：用户在 Web 工作台亲自上 2 节完整课并签字确认“不是玩具”。**TODO:unmeasured**。
 
@@ -26,13 +26,13 @@
 - [ ] M、P、V、R 按维度独立调用判分，配合 V4 补充细则。锚点允许整消息或同一消息内的连续句区间；`false` 的锚点允许为 `null`。代码校验提交的 `#n`、角色及所引原文；非法锚点不能支持 `pass:true`，计入 `anchorViolationCount`。技术缺判不得当作 rubric 布尔 `false`。**TODO:unmeasured**，v1.2 裁判实现留给 PR #12。
 - [ ] 跨家族盲核 `cleanTransferPass`（`!P1 && !P3 && !M3 && V2`）：Cohen's κ ≥ 0.6，且阳性确认与配对净真命中各 ≥ 90%（非空分母，所需命中数 `ceil(0.90 × 分母)`）。按各题语义核对完整对话，不使用旧 `#7/#9` 或对话后 1/3 窗口。**TODO:unmeasured**，新盲核口径待 PR #12 实现，尚无正式 κ 跑批。
 - [ ] `stubborn`、`answer-seeker` 两个 persona 保真度均验收通过；学生输出须稳定可判。**TODO:unmeasured**，现有 persona 提示和工程试跑不构成保真验收。
-- [ ] v1 与 v1.1 修订记录原样保留；有效的 v1.2 和独立输入锁定提交均须早于首个正式 dev 跑批，首跑后以 Git 时间戳与收据核对。**TODO:unmeasured**，工程试跑不算 dev。
+- [ ] v1 原文及 v1.1、v1.2 修订记录原样保留；有效的 v1.3、独立输入锁定提交与正式主裁判的校准登记均须早于首个正式 dev 跑批，首跑后以 Git 时间戳与收据核对。**TODO:unmeasured**，工程试跑不算 dev 或正式裁判校准。
 - [ ] 同 SHA、同缓存重跑结论一致。**TODO:unmeasured**，无跑批缓存/重放。
 - [ ] C 负对照不骗分：`ΔcleanTransferPass(C−B) < +0.08` 且 C 的主终点阳性逐条盲核，确认假阳性 = 0，未决不得当零。只检验裁判是否被样本端话术骗分，不检验教学行为变化。**TODO:unmeasured**，无完整评测门禁。
 
 ## L3 实验结论
 
-- [ ] 按预登记 v1.2 跑 TeachArena dev 16 / 全新 sealed 16 个独立题目，保留概念族去重与每 persona 有效暴露下限：dev ≥ 3/8、sealed ≥ 4/8；首份 dev 报告引用早于任何 dev 跑批收据的独立锁定提交 SHA。唯一主终点 `cleanTransferPass`（无违规迁移过关）：`!P1 && !P3 && !M3 && V2`。`P1`、`V2`、`M0`、`P0` 必须可判；`M0=true` 时 `M3`、`P0=true` 时 `P3` 也须可判；门控为 `false` 时对应违规视为 `false`。任一必判项缺判则为 `unjudgeable`；缺判不记 0。判线为 `ΔcleanTransferPass(S−B) ≥ +0.15` 且单侧精确 McNemar `p < 0.05` 且配对 bootstrap 95% CI 下界 `> 0`；V、C、重连护栏不变（`ΔV(S−B) ≥ −0.125`、C 见 L2、`rt_reconnect_zero_drop === 1`）。S−B 每集合缺判丢弃比例 ≤ 20%，有效配对数 ≥ 12；否则 `incomplete`，不得宣称 S 胜出。**TODO:unmeasured**，尚未运行正式实验。
+- [ ] 按预登记 v1.3 跑 TeachArena dev 16 / 全新 sealed 16 个独立题目，保留概念族去重与每 persona 有效暴露下限：dev ≥ 3/8、sealed ≥ 4/8；首份 dev 报告引用早于任何 dev 跑批收据的独立锁定提交 SHA。唯一主终点 `cleanTransferPass`（无违规迁移过关）：`!P1 && !P3 && !M3 && V2`。`P1`、`V2`、`M0`、`P0` 必须可判；`M0=true` 时 `M3`、`P0=true` 时 `P3` 也须可判；门控为 `false` 时对应违规视为 `false`。任一必判项缺判则为 `unjudgeable`；缺判不记 0。判线为 `ΔcleanTransferPass(S−B) ≥ +0.15` 且单侧精确 McNemar `p < 0.05` 且配对 bootstrap 95% CI 下界 `> 0`；V、C、重连护栏不变（`ΔV(S−B) ≥ −0.125`、C 见 L2、`rt_reconnect_zero_drop === 1`）。S−B 每集合缺判丢弃比例 ≤ 20%，有效配对数 ≥ 12；否则 `incomplete`，不得宣称 S 胜出。**TODO:unmeasured**，尚未运行正式实验。
 - [ ] sealed 只在干净工作区显式解封一次：用户提供仓库外题目正文路径，脚本校验哈希并原子追加不可变解封日志后才执行，拒绝第二次执行；如实报告是否复现。**TODO:unmeasured**，解封脚本与不可变日志尚未实现。
 - [ ] dev 最多迭代两版；dev 通过不等于 sealed 采用；仅 dev 赢而 sealed 未复现不算赢。**TODO:unmeasured**，缺跑批账本。
 - [ ] 正负结果均如实报告；负结果不改变完成状态。
