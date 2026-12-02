@@ -5,6 +5,7 @@ import { serve } from "@hono/node-server";
 import type { ServerRuntime } from "./agent-runtime.js";
 import { createApp } from "./app.js";
 import type { Turn } from "./runs.js";
+import type { Arm } from "./session-store.js";
 
 export type FrameData = {
   runId?: string;
@@ -63,8 +64,13 @@ export async function startLoopback(db: DatabaseSync, runtime: ServerRuntime) {
   await once(server, "listening");
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/sessions`;
   return {
-    async create() {
-      const response = await fetch(base, { method: "POST", signal: AbortSignal.timeout(15_000) });
+    async create(arm: Arm = "S") {
+      const response = await fetch(base, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ arm }),
+        signal: AbortSignal.timeout(15_000),
+      });
       if (response.status !== 201) throw new Error(`Create session HTTP ${response.status}`);
       return ((await response.json()) as { sessionId: string }).sessionId;
     },

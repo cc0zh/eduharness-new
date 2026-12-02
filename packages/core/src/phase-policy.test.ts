@@ -68,6 +68,19 @@ describe("phase policy", () => {
     expect(transitionPhase({ ...state, phase: "teach" }, "plan").issues).not.toEqual([]);
   });
 
+  it("uses taught core nodes only in the non-suspending arms", () => {
+    const teach = { ...state, phase: "teach" as const, taughtNodes: ["coreA"] };
+    expect(transitionPhase(teach, "practice", "taught-node").issues).toEqual([]);
+    expect(transitionPhase(teach, "practice").issues).not.toEqual([]);
+    expect(
+      transitionPhase(
+        { ...teach, taughtNodes: ["unknown"], completedChecks: ["coreA"] },
+        "practice",
+        "taught-node",
+      ).issues,
+    ).not.toEqual([]);
+  });
+
   it("identifies the suspended and current calls by call id, and rejects unknown calls", () => {
     const calls = [
       { toolCallId: "first", name: "ask_check" },

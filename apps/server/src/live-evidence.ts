@@ -21,6 +21,7 @@ export type ObservedRound = {
   phaseBefore: LessonPhase;
   phaseAfter?: LessonPhase;
   phaseTransitions?: LessonPhase[];
+  transferPosted?: boolean;
   terminal?: Terminal;
   ttftMs?: number;
 };
@@ -60,25 +61,41 @@ export function assistants(db: DatabaseSync, sessionId: string, runId?: string) 
     }));
 }
 
-export function phaseTransitions(db: DatabaseSync, sessionId: string, runId: string) {
-  const applied = new Set(
-    db
-      .prepare(`SELECT json_extract(payload_json, '$.toolCallId') AS id
+export function observeProgress(db: DatabaseSync, sessionId: string, round: ObservedRound) {
+  const applied = db
+    .prepare(`SELECT json_extract(payload_json, '$.toolCallId') AS id,
+      json_extract(payload_json, '$.toolName') AS name
     FROM run_telemetry WHERE session_id = ? AND run_id = ?
       AND json_extract(payload_json, '$.type') = 'tool_end'
-      AND json_extract(payload_json, '$.toolName') = 'transition_phase'
-      AND json_extract(payload_json, '$.isError') = 0`)
-      .all(sessionId, runId)
-      .map(({ id }) => id),
-  );
-  return assistants(db, sessionId, runId).flatMap(({ message }) => {
-    if (message.stopReason === "aborted" || message.stopReason === "error") return [];
-    return message.content.flatMap((block) =>
-      block.type === "toolCall" && applied.has(block.id)
-        ? [block.arguments.phase as LessonPhase]
-        : [],
-    );
-  });
+      AND json_extract(payload_json, '$.toolName') IN ('transition_phase', 'pose_problem')
+      AND json_extract(payload_json, '$.isError') = 0 ORDER BY seq`)
+    .all(sessionId, round.runId);
+  const calls = new Map<string, Record<string, unknown>>();
+  for (const { message } of assistants(db, sessionId, round.runId)) {
+    if (message.stopReason === "aborted" || message.stopReason === "error") continue;
+    for (const block of message.content) {
+      if (block.type === "toolCall") calls.set(block.id, block.arguments);
+    }
+  }
+  let phaseAfter = round.phaseBefore;
+  let transferPosted = false;
+  const phaseTransitions: LessonPhase[] = [];
+  for (const { id, name } of applied) {
+    const args = calls.get(String(id));
+    if (!args) continue;
+    if (name === "pose_problem") {
+      if (
+        phaseAfter === "practice" &&
+        typeof args.transferContext === "string" &&
+        args.transferContext.trim()
+      )
+        transferPosted = true;
+    } else if (args.phase !== phaseAfter) {
+      phaseAfter = args.phase as LessonPhase;
+      phaseTransitions.push(phaseAfter);
+    }
+  }
+  return { phaseAfter, phaseTransitions, transferPosted };
 }
 
 export function suspensionEvidence(

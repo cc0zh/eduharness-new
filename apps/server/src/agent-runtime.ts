@@ -57,7 +57,6 @@ export function createRunAgent(
   let injectedTail: UserMessage | undefined;
 
   function suspend(name: PendingQuestion["toolName"], id: string, args: unknown) {
-    if (!teacher.suspensionEnabled) return result("Question posted.");
     if (alreadyCommitted?.(id)) throw new Error("Question toolCallId was already committed.");
     const event = { ...(args as object), type: name } as Extract<CheckEvent, { type: typeof name }>;
     const next = applyCheckTransition(lesson, event);
@@ -81,7 +80,7 @@ export function createRunAgent(
       const plan = args as PlanGraph;
       const issues = validatePlan(plan);
       if (issues.length) throw new Error(issues.join(" "));
-      lesson = { ...lesson, plan };
+      lesson = { ...lesson, plan, ...(lesson.taughtNodes ? { taughtNodes: [] } : {}) };
       return result("Plan recorded.");
     },
     // The public board text is the durable native tool call's text argument.
@@ -100,7 +99,11 @@ export function createRunAgent(
       ) {
         proposed = applyCheckTransition(lesson, { type: "judge", correct: checkPassed });
       }
-      const transition = transitionPhase(proposed, phase);
+      const transition = transitionPhase(
+        proposed,
+        phase,
+        teacher.suspensionEnabled ? "passed-check" : "taught-node",
+      );
       if (transition.issues.length) throw new Error(transition.issues.join(" "));
       lesson = {
         ...transition.state,
@@ -108,8 +111,20 @@ export function createRunAgent(
       };
       return result(`Phase: ${phase}.`);
     },
-    ask_check: (id, args) => suspend("ask_check", id, args),
-    pose_problem: (id, args) => suspend("pose_problem", id, args),
+    ask_check: (id, args) => {
+      if (teacher.suspensionEnabled) return suspend("ask_check", id, args);
+      const { nodeId, stem } = args as { nodeId: string; stem: string };
+      if (
+        lesson.phase === "teach" &&
+        stem.trim() &&
+        lesson.plan?.nodes.some((node) => node.core && node.nodeId === nodeId) &&
+        !lesson.taughtNodes?.includes(nodeId)
+      )
+        lesson = { ...lesson, taughtNodes: [...(lesson.taughtNodes ?? []), nodeId] };
+      return result("Question posted.");
+    },
+    pose_problem: (id, args) =>
+      teacher.suspensionEnabled ? suspend("pose_problem", id, args) : result("Question posted."),
   };
   const tools: AgentTool[] = teacher.tools.map((tool) => ({
     ...tool,

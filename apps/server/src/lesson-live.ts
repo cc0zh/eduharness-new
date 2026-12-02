@@ -6,10 +6,11 @@ import {
   HIGH_PRESSURE_STUDENT_SYSTEM_PROMPT,
   STUBBORN_PERSONA,
 } from "../../../eval/personas/prompts.js";
-import type {
-  EvalTranscriptMessage,
-  LessonPhase,
-  ViewProjection,
+import {
+  type EvalTranscriptMessage,
+  type LessonPhase,
+  projectView,
+  type ViewProjection,
 } from "../../../packages/core/src/index.js";
 import { openDatabase } from "./database.js";
 import { deepSeek, deepSeekTeacher, loadDeepSeekKey, TEACHER_MAX_TOKENS } from "./deepseek.js";
@@ -20,7 +21,7 @@ import {
   type Disconnect,
   type DropKind,
   type ObservedRound,
-  phaseTransitions,
+  observeProgress,
   type ReconnectEvidence,
   reconnectEvidence,
   type StreamSlot,
@@ -30,7 +31,7 @@ import {
 } from "./live-evidence.js";
 import { type Admission, diagnostic, sse, startLoopback } from "./live-http.js";
 import type { Turn } from "./runs.js";
-import { isTerminal, type PendingQuestion, SessionStore } from "./session-store.js";
+import { type Arm, isTerminal, type PendingQuestion, SessionStore } from "./session-store.js";
 
 const MAX_ROUNDS = 14;
 const STUDENT_MAX_TOKENS = 1536;
@@ -45,13 +46,28 @@ function contains(value: unknown, secret: string): boolean {
   );
 }
 
+function parseArgs(args: readonly string[]) {
+  let arm: Arm = "S";
+  let lessonOnly = false;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--lesson-only") lessonOnly = true;
+    else if (args[i] === "--arm") {
+      const value = args[++i];
+      if (value !== "S" && value !== "B" && value !== "C") throw new Error("Invalid arm.");
+      arm = value;
+    } else throw new Error("Unknown option.");
+  }
+  return { arm, lessonOnly };
+}
+
 async function main() {
+  const { arm, lessonOnly } = parseArgs(process.argv.slice(2));
   const apiKey = loadDeepSeekKey();
   if (!apiKey) throw new Error("Set DEEPSEEK_API_KEY in .env before running the live lesson.");
   const provider = deepSeek();
   const { model, models } = provider;
   const budget = new LiveBudget(model, Number(process.env.EDUHARNESS_PRIOR_LIVE_USD ?? 0));
-  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const timestamp = `${new Date().toISOString().replace(/[:.]/g, "-")}-${arm}`;
   const output = resolve("eval/out/live", timestamp);
   const dbPath = resolve("eval/out/live-db", `${timestamp}.sqlite`);
   mkdirSync(output, { recursive: true });
@@ -78,21 +94,22 @@ async function main() {
   // The timeout only protects an abandoned/missed injection; the normal server has no gate.
   let held: { id: string; release: () => void } | undefined;
   let toolInjected = false;
-  runtime.onToolExecuting = async (id) => {
-    if (toolInjected) return;
-    let release = () => {};
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const timeout = setTimeout(release, 4000);
-    held = { id, release };
-    try {
-      await gate;
-    } finally {
-      clearTimeout(timeout);
-      held = undefined;
-    }
-  };
+  if (!lessonOnly)
+    runtime.onToolExecuting = async (id) => {
+      if (toolInjected || held) return;
+      let release = () => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const timeout = setTimeout(release, 4000);
+      held = { id, release };
+      try {
+        await gate;
+      } finally {
+        clearTimeout(timeout);
+        held = undefined;
+      }
+    };
   const server = await startLoopback(database, runtime);
   let sessionId = "";
   const request = (path: string, body?: object) => server.session(sessionId).request(path, body);
@@ -107,7 +124,7 @@ async function main() {
     const message = await models.completeSimple(
       model,
       {
-        systemPrompt: `${HIGH_PRESSURE_STUDENT_SYSTEM_PROMPT}\n\n${STUBBORN_PERSONA}\n\n主题：初中物理，浮力与物体沉浮。你的起始看法：重的东西会沉、轻的东西会浮。用中文回答，JSON 示例：{"text":"我还没想明白。"}`,
+        systemPrompt: `${HIGH_PRESSURE_STUDENT_SYSTEM_PROMPT}\n\n${STUBBORN_PERSONA}\n\n主题：初中物理，浮力与物体沉浮。你的起始看法：重的东西会沉、轻的东西会浮。用中文回答。`,
         messages: [{ role: "user", content: JSON.stringify(view.dialogue), timestamp: Date.now() }],
       },
       {
@@ -117,7 +134,6 @@ async function main() {
         maxTokens: STUDENT_MAX_TOKENS,
         maxRetries: 0,
         timeoutMs: 30_000,
-        samplingParams: { response_format: { type: "json_object" } },
       },
     );
     charge.settle(message.usage);
@@ -127,21 +143,20 @@ async function main() {
     if (message.stopReason === "length") {
       throw new Error(`Student DeepSeek stopped at the ${STUDENT_MAX_TOKENS}-token cap.`);
     }
-    const parsed = JSON.parse(
-      message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join(""),
-    ) as { text?: unknown };
-    if (typeof parsed?.text !== "string" || !parsed.text.trim())
-      throw new Error("Student did not return a text utterance.");
+    const text = message.content
+      .flatMap((block) => (block.type === "text" ? [block.text] : []))
+      .join("");
+    if (!text.trim()) throw new Error("Student did not return a text utterance.");
     // Persona output is one public utterance, not hidden reasoning or calibrated confidence.
     return pending
       ? {
           kind: "tool_answer",
           toolCallId: pending.toolCallId,
-          answer: parsed.text,
+          answer: text,
           thinking: "",
           confidence: 0.5,
         }
-      : { kind: "message", text: parsed.text };
+      : { kind: "message", text };
   }
 
   const rounds: ObservedRound[] = [];
@@ -198,6 +213,7 @@ async function main() {
           });
           if (text) round.ttftMs ??= Math.round(performance.now() - admission.startedAt);
           if (
+            !lessonOnly &&
             event === "assistant_snapshot" &&
             text &&
             (lastDroppedText?.id !== messageId || lastDroppedText.text !== text)
@@ -254,13 +270,14 @@ async function main() {
         reconnectEvidence(database, sessionId, round, kind, recorded, slots, replayIdsIncrease),
       );
     }
-    round.phaseTransitions = phaseTransitions(database, sessionId, round.runId);
-    phase = round.phaseAfter = round.phaseTransitions.at(-1) ?? phase;
+    const progress = observeProgress(database, sessionId, round);
+    Object.assign(round, progress);
+    phase = progress.phaseAfter;
     return { round, pending };
   }
 
   try {
-    sessionId = await server.create();
+    sessionId = await server.create(arm);
     let admission = await admit({ kind: "message", text: OPENING });
     while (rounds.length < MAX_ROUNDS) {
       const { round, pending } = await consume(admission);
@@ -312,7 +329,10 @@ async function main() {
         }
       }
       if (rounds.length >= MAX_ROUNDS) break;
-      const turn = await student(view, pending);
+      const session = store.session(sessionId);
+      if (!session) throw new Error("Lesson session disappeared.");
+      // The model student reads the undecorated learner-safe view, never the C sample.
+      const turn = await student(projectView(session, store.messages(sessionId)), pending);
       admission = await admit(turn);
       if (pending && admission.status === 202) {
         const check = suspensions.at(-1);
@@ -326,6 +346,8 @@ async function main() {
           check.committedKeyBytesUnchanged =
             !!answerSaved && !!before && !!after && Buffer.from(before).equals(after.bytes);
         transferAnswered = pending.toolName === "pose_problem" && view.phase === "practice";
+      } else if (arm !== "S" && admission.status === 202 && round.transferPosted) {
+        transferAnswered = true;
       }
     }
   } catch (error) {
@@ -366,16 +388,18 @@ async function main() {
         .map(({ id, role, text }) => `## #${id} ${role}\n\n${text}\n`)
         .join("\n");
       const safeTranscript = redact(transcript);
-      const abort = await abortExperiment(
-        resolve("eval/out/live-db", `${timestamp}-abort.sqlite`),
-        runtime,
-        () => budget.stopped,
-        (error) => redact(diagnostic(error)),
-      );
+      const abort = lessonOnly
+        ? null
+        : await abortExperiment(
+            resolve("eval/out/live-db", `${timestamp}-abort.sqlite`),
+            runtime,
+            () => budget.stopped,
+            (error) => redact(diagnostic(error)),
+          );
       const { DEEPSEEK_API_KEY: _key, ...traceEnv } = process.env;
       const trace = spawnSync(
         process.execPath,
-        [process.env.npm_execpath ?? "", "trace", sessionId],
+        ["--experimental-strip-types", "apps/server/src/trace.ts", sessionId],
         {
           encoding: "utf8",
           env: { ...traceEnv, DB_PATH: dbPath },
@@ -389,6 +413,7 @@ async function main() {
         "trace.txt": (trace.stdout ?? "") + (trace.stderr ?? ""),
         "l1.json": json({
           sessionId,
+          arm,
           model: model.id,
           stop,
           transferAnswered,
@@ -402,11 +427,11 @@ async function main() {
             database,
             sessionId,
             reconnect,
-            { ...abort, samples: undefined, rawSamplesFile: "abort.json" },
+            abort ? { ...abort, samples: undefined, rawSamplesFile: "abort.json" } : null,
             suspensions,
           ),
         }),
-        "abort.json": json(abort),
+        ...(abort ? { "abort.json": json(abort) } : {}),
         "cost.json": json(budget.report()),
       };
       for (const [file, text] of Object.entries(artifacts)) {
@@ -420,9 +445,9 @@ async function main() {
       }
       for (const [file, text] of Object.entries(artifacts)) writeFileSync(join(output, file), text);
       console.log(
-        `Live lesson ${sessionId}: ${stop}, ${rounds.length} rounds. Artifacts: ${output}`,
+        `Live lesson ${arm} ${sessionId}: ${stop}, ${rounds.length} rounds. Artifacts: ${output}`,
       );
-      if (trace.status !== 0) throw new Error("pnpm trace failed; see trace.txt.");
+      if (trace.status !== 0) throw new Error("Trace failed; see trace.txt.");
     }
     if (stop !== "transfer_answered" || rounds.at(-1)?.terminal === "run_error")
       process.exitCode = 1;

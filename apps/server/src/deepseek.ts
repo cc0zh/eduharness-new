@@ -37,14 +37,10 @@ export function deepSeekTeacher(
       timeoutMs: 30_000,
     }),
 ): ServerRuntime {
-  const teacher = buildTeacherConfig("S");
   return {
     model,
     streamFn,
     thinkingLevel: "low",
-    teacher(arm) {
-      if (arm !== "S") throw new Error("The DeepSeek teacher only runs the S arm.");
-      return teacher;
-    },
+    teacher: buildTeacherConfig,
   };
 }

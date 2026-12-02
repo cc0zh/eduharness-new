@@ -16,6 +16,8 @@ export interface LessonState {
   readonly turnsInPhase?: number;
   readonly plan?: PlanGraph;
   readonly completedChecks: readonly string[];
+  /** Without suspension, posting a check in teach records coverage, not mastery. */
+  readonly taughtNodes?: readonly string[];
   readonly suspended?: {
     readonly kind: "ask_check" | "pose_problem";
     readonly nodeId?: string;

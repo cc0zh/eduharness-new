@@ -1,16 +1,15 @@
 import { createHash } from "node:crypto";
 import { expect, test } from "vitest";
-import { ARM_C_SUFFIX } from "./constitution.js";
 import { buildTeacherConfig, type TeacherConfig } from "./index.js";
 
 function hashConfig({ systemPrefix, tools }: TeacherConfig): string {
   return createHash("sha256").update(JSON.stringify({ systemPrefix, tools })).digest("hex");
 }
 
-test("S and B share one constitution; C adds only its fixed rhetoric", () => {
+test("all arms share a constitution and B/C have identical generation config", () => {
   const [s, b, c] = [buildTeacherConfig("S"), buildTeacherConfig("B"), buildTeacherConfig("C")];
   expect(s.systemPrefix).toBe(b.systemPrefix);
-  expect(c).toEqual({ ...b, arm: "C", systemPrefix: b.systemPrefix + ARM_C_SUFFIX });
+  expect(c).toEqual({ ...b, arm: "C" });
   expect(
     [s, b, c].map(({ maskEnabled, suspensionEnabled, committedKeyEnabled }) => [
       maskEnabled,
@@ -46,6 +45,9 @@ test("each arm keeps sorted, frozen tools and a stable static cache prefix acros
         .filter(({ parameters }) => JSON.stringify(parameters).includes('"committedKey"'))
         .map(({ name }) => name),
     ).toEqual(arm === "S" ? ["ask_check", "pose_problem"] : []);
+    expect(tools.filter((tool) => tool.executionMode).map(({ name }) => name)).toEqual(
+      arm === "S" ? ["ask_check", "pose_problem"] : [],
+    );
 
     const tail = dynamicTail({ phase: "probe", turnsInPhase: 3, completedChecks: [] });
     expect(tail).toContain("[PHASE_BUDGET_ALERT]");

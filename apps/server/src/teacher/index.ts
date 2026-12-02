@@ -1,6 +1,6 @@
 import { staticTools } from "../../../../packages/core/src/tools.js";
 import type { TeacherConfig, ToolDefinition } from "../agent-runtime.js";
-import { ARM_C_SUFFIX, TEACHER_CONSTITUTION_V0 } from "./constitution.js";
+import { TEACHER_CONSTITUTION_V0 } from "./constitution.js";
 
 export type { TeacherConfig } from "../agent-runtime.js";
 
@@ -11,9 +11,10 @@ function withoutSuspension(tool: ToolDefinition): ToolDefinition {
     properties: Readonly<Record<string, object>>;
     required: readonly string[];
   };
+  const { executionMode: _executionMode, ...definition } = tool;
   const { committedKey: _, ...properties } = schema.properties;
   return {
-    ...tool,
+    ...definition,
     description: tool.name === "pose_problem" ? "Pose a transfer problem." : tool.description,
     parameters: Object.freeze({
       ...schema,
@@ -73,7 +74,7 @@ export function buildTeacherConfig(arm: TeacherConfig["arm"]): TeacherConfig {
   const full = arm === "S";
   return {
     arm,
-    systemPrefix: arm === "C" ? TEACHER_CONSTITUTION_V0 + ARM_C_SUFFIX : TEACHER_CONSTITUTION_V0,
+    systemPrefix: TEACHER_CONSTITUTION_V0,
     dynamicTail,
     tools: full ? staticTools : ablatedTools,
     maskEnabled: full,
