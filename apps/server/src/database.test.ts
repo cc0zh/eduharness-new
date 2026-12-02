@@ -13,7 +13,7 @@ afterEach(() => {
 });
 
 describe("SQLite Day 0 schema", () => {
-  it("creates four tables, round-trips messages by seq, and rolls back a transaction", () => {
+  it("creates the schema, round-trips messages by seq, and rolls back a transaction", () => {
     const directory = mkdtempSync(join(tmpdir(), "eduharness-sqlite-"));
     directories.push(directory);
     const database = openDatabase(join(directory, "smoke.sqlite"));
@@ -25,7 +25,13 @@ describe("SQLite Day 0 schema", () => {
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
         .all()
         .map((row) => row.name);
-      expect(tables).toEqual(["compactions", "messages", "run_telemetry", "sessions"]);
+      expect(tables).toEqual([
+        "compactions",
+        "messages",
+        "model_requests",
+        "run_telemetry",
+        "sessions",
+      ]);
 
       database
         .prepare(

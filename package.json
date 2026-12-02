@@ -8,7 +8,8 @@
     "lint": "biome check apps packages eval",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run --exclude scripts/diff-policy-audit.cli.test.mjs",
-    "build": "pnpm -r build"
+    "build": "pnpm -r build",
+    "trace": "node --experimental-strip-types apps/server/src/trace.ts"
   },
   "keywords": [],
   "author": "",
