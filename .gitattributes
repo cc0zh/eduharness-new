@@ -1,1 +1,35 @@
+* text=auto eol=lf
+*.7z binary
+*.a binary
+*.avi binary
+*.bin binary
+*.bmp binary
+*.class binary
+*.dll binary
+*.doc binary
+*.docx binary
+*.eot binary
+*.exe binary
+*.gif binary
+*.gz binary
+*.ico binary
+*.jpeg binary
+*.jpg binary
+*.lockb binary
+*.mp3 binary
+*.mp4 binary
+*.o binary
+*.otf binary
+*.pdf binary
+*.png binary
+*.so binary
+*.sqlite binary
+*.sqlite3 binary
+*.tar binary
+*.ttf binary
+*.wasm binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.zip binary
 eval/scripts/*.ts text eol=lf
