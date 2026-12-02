@@ -51,7 +51,11 @@ export function evidenceCatalog(messages: readonly EvalTranscriptMessage[]) {
   });
   return {
     dialogue,
-    ids: [...starts.keys()],
+    idsFor(role: EvalTranscriptMessage["role"], sentencesOnly = false) {
+      return [...starts].flatMap(([id, entry]) =>
+        entry.message.role === role && (!sentencesOnly || entry.index !== undefined) ? [id] : [],
+      );
+    },
     resolve(passage: unknown, through: unknown) {
       const first = typeof passage === "string" ? starts.get(passage) : undefined;
       if (!first) return;

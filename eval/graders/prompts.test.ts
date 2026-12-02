@@ -22,4 +22,7 @@ it("renders only the selected active dimension and V4 clarifications", () => {
       expect(prompt).not.toContain(`${item.itemId}: ${item.text}`);
   }
   expect(() => buildBinaryJudgePrompt("agency_handoff")).toThrow("Inactive rubric dimension");
+  expect(buildBinaryJudgePrompt("verification_or_transfer")).toContain(
+    "transferV2 evidence keys: prompt=teacher, response=learner.",
+  );
 });
