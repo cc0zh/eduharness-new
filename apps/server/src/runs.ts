@@ -32,6 +32,7 @@ class ActiveRun {
   readonly id = randomUUID();
   agent?: Agent;
   abortRequested = false;
+  runningTool?: { toolCallId: string; toolName: string };
   slot?: Slot;
   readonly writes: (() => void)[] = [];
 
@@ -141,6 +142,12 @@ export class Runs {
   abort(sessionId: string) {
     const run = this.active.get(sessionId);
     if (!run) return undefined;
+    if (!run.abortRequested) {
+      this.queueEvent(run, {
+        type: "run_abort_requested",
+        injected: this.runtime?.abortExperiment === true,
+      });
+    }
     run.abortRequested = true;
     run.agent?.abort();
     return this.activeStatus(run);
@@ -152,6 +159,11 @@ export class Runs {
 
   snapshot(sessionId: string) {
     return this.active.get(sessionId)?.snapshot();
+  }
+
+  runningTool(sessionId: string) {
+    const run = this.active.get(sessionId);
+    if (run?.runningTool) return { runId: run.id, ...run.runningTool };
   }
 
   subscribe(sessionId: string, listener: () => void) {
@@ -201,6 +213,7 @@ export class Runs {
     let stopReason: Assistant["stopReason"] | undefined;
     let failed = false;
     let question: PendingQuestion | undefined;
+    let suspendedLesson: StoredSession["lesson"] | undefined;
     const results: PersistedMessage[] = [];
 
     const persistTurn = () => {
@@ -249,6 +262,14 @@ export class Runs {
           ledger.stream,
           this.store.messages(sessionId).map(({ message }) => message),
           lesson,
+          runtime.thinkingLevel,
+          runtime.onToolExecuting &&
+            ((toolCallId, toolName) => {
+              run.runningTool = { toolCallId, toolName };
+              this.notify(sessionId);
+              return runtime.onToolExecuting?.(toolCallId, toolName);
+            }),
+          (toolCallId) => !!this.store.commitment(sessionId, toolCallId),
         );
         run.agent = wired.agent;
         const onEvent = (event: AgentEvent) => {
@@ -261,6 +282,7 @@ export class Runs {
           }
           if (event.type === "message_end" && event.message.role === "assistant" && run.slot) {
             const message = event.message;
+            if (message.stopReason === "error") runtime.onRunError?.(run.id, message.errorMessage);
             ledger.finish(message, run.abortRequested);
             if (
               assistantText(message) ||
@@ -279,6 +301,10 @@ export class Runs {
             });
           }
           if (event.type === "tool_execution_end") {
+            if (run.runningTool?.toolCallId === event.toolCallId) {
+              run.runningTool = undefined;
+              this.notify(sessionId);
+            }
             this.queueEvent(run, {
               type: "tool_end",
               toolCallId: event.toolCallId,
@@ -294,9 +320,9 @@ export class Runs {
           if (event.type === "turn_end") {
             persistTurn();
             if (stopReason !== "aborted" && stopReason !== "error") {
-              session.lesson = wired.lesson();
               question = wired.pending();
-              session.pendingToolCallId = question?.toolCallId ?? null;
+              if (question) suspendedLesson = wired.lesson();
+              else session.lesson = wired.lesson();
             }
             // A suspended question and its terminal marker become visible together.
             if (!question) this.flush(run, () => this.store.save(session));
@@ -309,7 +335,8 @@ export class Runs {
           ledger.finish(undefined, run.abortRequested);
         }
       }
-    } catch {
+    } catch (error) {
+      runtime.onRunError?.(run.id, error);
       failed = true;
     }
 
@@ -327,7 +354,17 @@ export class Runs {
       } else if (failed || stopReason === "error") {
         this.queueEvent(run, { type: "run_error" });
       } else if (question) {
-        this.queueEvent(run, { type: "awaiting_input", ...question });
+        const seq = run.nextSeq();
+        const pending = question;
+        const durableLesson = suspendedLesson;
+        const key = durableLesson?.suspended?.committedKey;
+        if (!durableLesson) throw new Error("Missing suspended lesson state");
+        session.lesson = durableLesson;
+        session.pendingToolCallId = pending.toolCallId;
+        run.writes.push(() => {
+          if (key) this.store.insertCommitment(sessionId, pending.toolCallId, run.id, seq, key);
+          this.store.insertEvent(sessionId, run.id, seq, { type: "awaiting_input", ...pending });
+        });
       } else {
         this.queueEvent(run, { type: "run_end" });
       }

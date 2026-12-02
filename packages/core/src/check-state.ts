@@ -13,8 +13,13 @@ export interface PlanGraph {
 
 export interface LessonState {
   readonly phase: LessonPhase;
+  readonly turnsInPhase?: number;
   readonly plan?: PlanGraph;
   readonly completedChecks: readonly string[];
+  /** In B/C, a posted check is eligible once a later learner message is admitted. */
+  readonly postedTeachChecks?: readonly { readonly nodeId: string; readonly studentTurn: number }[];
+  /** Coverage confirmed on entry to practice, not mastery. */
+  readonly taughtNodes?: readonly string[];
   readonly suspended?: {
     readonly kind: "ask_check" | "pose_problem";
     readonly nodeId?: string;
@@ -40,6 +45,7 @@ export type CheckEvent =
     }
   | {
       readonly type: "pose_problem";
+      readonly nodeId: string;
       readonly transferContext: string;
       readonly rubric: string;
       readonly committedKey: string;
@@ -96,6 +102,7 @@ export function applyCheckTransition(state: LessonState, event: CheckEvent): Les
       ...state,
       suspended: {
         kind: "pose_problem",
+        nodeId: event.nodeId,
         prompt: event.transferContext,
         rubric: event.rubric,
         committedKey: event.committedKey,

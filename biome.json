@@ -1,6 +1,6 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.9/schema.json",
-  "files": { "ignoreUnknown": true, "includes": ["**", "!.git", "!node_modules", "!**/dist"] },
+  "files": { "ignoreUnknown": true, "includes": ["**", "!.git", "!node_modules", "!**/dist", "!eval/out"] },
   "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2, "lineWidth": 100 },
   "linter": {
     "enabled": true,

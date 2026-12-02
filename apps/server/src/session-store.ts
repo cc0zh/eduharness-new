@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  type LessonArm,
   type LessonState,
   type NativeMessage,
   type PersistedMessage,
@@ -9,12 +10,14 @@ import {
 } from "../../../packages/core/src/index.js";
 import { transaction } from "./database.js";
 
-export type Arm = "S" | "B" | "C";
+export type Arm = LessonArm;
 export type Terminal = "run_end" | "run_aborted" | "run_error" | "awaiting_input";
 export type PendingQuestion = { toolCallId: string; toolName: "ask_check" | "pose_problem" };
 
 export type RunEvent =
-  | { type: "run_start" | Exclude<Terminal, "awaiting_input"> }
+  | { type: "run_start" | "run_end" | "run_aborted" }
+  | { type: "run_abort_requested"; injected: boolean }
+  | { type: "run_error"; reason?: "interrupted_by_restart" }
   | ({ type: "awaiting_input" } & PendingQuestion)
   | { type: "tool_start"; toolCallId: string; toolName: string }
   | { type: "tool_end"; toolCallId: string; toolName: string; isError: boolean };
@@ -39,13 +42,13 @@ export function assistantText(message: Extract<NativeMessage, { role: "assistant
   return message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
 }
 
-function publicMessage(messageId: string, message: NativeMessage) {
+function publicMessage(messageId: string, message: NativeMessage, failed?: ReadonlySet<string>) {
   if (message.role === "user") return { messageId, role: message.role, text: message.content };
   if (message.role !== "assistant") return { messageId, role: message.role };
   const toolPrompts =
     message.stopReason === "aborted" || message.stopReason === "error"
       ? []
-      : message.content.flatMap((block) => visibleToolText(block) ?? []);
+      : message.content.flatMap((block) => visibleToolText(block, failed) ?? []);
   return {
     messageId,
     role: message.role,
@@ -157,11 +160,25 @@ export class SessionStore {
             toolName: event.toolName,
             isError: event.type === "tool_end" ? event.isError : undefined,
           }
-        : { type: event.type };
+        : event;
     this.database
       .prepare(`INSERT INTO run_telemetry
       (telemetry_id, session_id, run_id, seq, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
       .run(randomUUID(), sessionId, runId, seq, JSON.stringify(payload), Date.now());
+  }
+
+  insertCommitment(sessionId: string, toolCallId: string, runId: string, seq: number, key: string) {
+    this.database
+      .prepare(`INSERT INTO question_commitments
+      (session_id, tool_call_id, run_id, awaiting_seq, committed_key) VALUES (?, ?, ?, ?, ?)`)
+      .run(sessionId, toolCallId, runId, seq, Buffer.from(key, "utf8"));
+  }
+
+  commitment(sessionId: string, toolCallId: string) {
+    return this.database
+      .prepare(`SELECT run_id AS runId, awaiting_seq AS seq, committed_key AS bytes
+      FROM question_commitments WHERE session_id = ? AND tool_call_id = ?`)
+      .get(sessionId, toolCallId) as { runId: string; seq: number; bytes: Uint8Array } | undefined;
   }
 
   latestRun(sessionId: string) {
@@ -172,7 +189,42 @@ export class SessionStore {
     return row && { runId: String(row.runId), seq: Number(row.seq), type: String(row.type) };
   }
 
+  recoverInterruptedRuns() {
+    this.write(() => {
+      const orphaned = this.database
+        .prepare(`SELECT start.session_id AS sessionId, start.run_id AS runId
+          FROM run_telemetry AS start
+          WHERE json_extract(start.payload_json, '$.type') = 'run_start'
+            AND NOT EXISTS (
+              SELECT 1 FROM run_telemetry AS tail
+              WHERE tail.session_id = start.session_id AND tail.run_id = start.run_id
+                AND tail.seq > start.seq AND json_extract(tail.payload_json, '$.type')
+                  IN ('run_end', 'run_aborted', 'run_error', 'awaiting_input')
+            ) ORDER BY start.session_id, start.seq`)
+        .all();
+      for (const row of orphaned) {
+        const sessionId = String(row.sessionId);
+        this.insertEvent(sessionId, String(row.runId), this.lastSeq(sessionId) + 1, {
+          type: "run_error",
+          reason: "interrupted_by_restart",
+        });
+      }
+    });
+  }
+
+  failedToolCalls(sessionId: string) {
+    return new Set(
+      this.database
+        .prepare(`SELECT json_extract(native_json, '$.toolCallId') AS id
+      FROM messages WHERE session_id = ? AND role = 'toolResult'
+        AND json_extract(native_json, '$.isError') = 1`)
+        .all(sessionId)
+        .map(({ id }) => String(id)),
+    );
+  }
+
   replay(sessionId: string, afterSeq: number) {
+    let failed: ReadonlySet<string> | undefined;
     return this.database
       .prepare(`SELECT seq, run_id AS runId, message_id AS messageId, native_json AS payload
       FROM messages WHERE session_id = ? AND seq > ?
@@ -183,11 +235,17 @@ export class SessionStore {
         const { seq, runId, messageId, payload } = row;
         if (typeof messageId === "string") {
           const message = JSON.parse(String(payload)) as NativeMessage;
+          if (
+            message.role === "assistant" &&
+            message.content.some((block) => block.type === "toolCall")
+          ) {
+            failed ??= this.failedToolCalls(sessionId);
+          }
           return {
             seq: Number(seq),
             runId,
             type: "message",
-            payload: publicMessage(messageId, message),
+            payload: publicMessage(messageId, message, failed),
           };
         }
         const { type, ...data } = JSON.parse(String(payload)) as RunEvent;

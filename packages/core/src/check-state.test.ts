@@ -59,6 +59,7 @@ describe("suspended check state", () => {
     };
     state = applyCheckTransition(state, {
       type: "pose_problem",
+      nodeId: "core",
       transferContext: "A similar shape has twice the scale factor.",
       rubric: "Explain the changed area ratio.",
       committedKey: key,

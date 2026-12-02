@@ -49,7 +49,10 @@ describe("phase policy", () => {
   });
 
   it("allows only forward transitions and requires a closed core check before practice", () => {
-    expect(transitionPhase(state, "teach").issues).toEqual([]);
+    expect(transitionPhase(state, "teach").issues).not.toEqual([]);
+    const plan = transitionPhase(state, "plan");
+    expect(plan.issues).toEqual([]);
+    expect(transitionPhase(plan.state, "teach").issues).toEqual([]);
     expect(
       transitionPhase({ ...state, phase: "practice", completedChecks: ["coreA"] }, "probe").issues,
     ).not.toEqual([]);
@@ -63,6 +66,19 @@ describe("phase policy", () => {
       transitionPhase({ ...state, phase: "teach", completedChecks: ["coreA"] }, "practice").issues,
     ).toEqual([]);
     expect(transitionPhase({ ...state, phase: "teach" }, "plan").issues).not.toEqual([]);
+  });
+
+  it("uses taught core nodes only in the non-suspending arms", () => {
+    const teach = { ...state, phase: "teach" as const, taughtNodes: ["coreA"] };
+    expect(transitionPhase(teach, "practice", "taught-node").issues).toEqual([]);
+    expect(transitionPhase(teach, "practice").issues).not.toEqual([]);
+    expect(
+      transitionPhase(
+        { ...teach, taughtNodes: ["unknown"], completedChecks: ["coreA"] },
+        "practice",
+        "taught-node",
+      ).issues,
+    ).not.toEqual([]);
   });
 
   it("identifies the suspended and current calls by call id, and rejects unknown calls", () => {

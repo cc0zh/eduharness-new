@@ -67,7 +67,7 @@ const phaseAllow: Record<LessonPhase, readonly string[]> = {
   probe: ["plan_init", "calc_verify", "update_board", "transition_phase"],
   plan: ["plan_init", "calc_verify", "update_board", "transition_phase"],
   teach: ["ask_check", "calc_verify", "update_board", "transition_phase"],
-  practice: ["pose_problem", "ask_check", "calc_verify", "update_board", "transition_phase"],
+  practice: ["pose_problem", "calc_verify", "update_board", "transition_phase"],
 };
 
 function batchDenial(context: string): ToolDecision {
@@ -81,6 +81,7 @@ export function decideToolCall(
   state: LessonState,
   toolName: string,
   batchContext: BatchContext,
+  args?: Readonly<Record<string, unknown>>,
 ): ToolDecision {
   if (!toolNames.includes(toolName as (typeof toolNames)[number]))
     return {
@@ -111,22 +112,34 @@ export function decideToolCall(
   if (!phaseAllow[state.phase].includes(toolName)) {
     const next =
       state.phase === "probe"
-        ? `call plan_init with a valid DAG and transition_phase('teach')`
+        ? `call transition_phase('plan'), record a DAG with plan_init, then call transition_phase('teach')`
         : state.phase === "plan"
           ? `call transition_phase('teach')`
           : state.phase === "teach"
             ? `complete an ask_check answer-and-judge loop, then transition_phase('practice')`
-            : `continue with pose_problem, ask_check, calc_verify, or update_board`;
+            : `use pose_problem for practice questions, or continue with calc_verify or update_board`;
     return {
       allowed: false,
       message: `Current phase is '${state.phase}'. To use ${toolName}, ${next}.`,
+    };
+  }
+  if (
+    toolName === "pose_problem" &&
+    !state.plan?.nodes.some(
+      (node) =>
+        node.core && node.nodeId === args?.nodeId && state.completedChecks.includes(node.nodeId),
+    )
+  ) {
+    return {
+      allowed: false,
+      message: "pose_problem requires a core nodeId with a passed ask_check.",
     };
   }
   return { allowed: true };
 }
 
 const nextPhases: Record<LessonPhase, readonly LessonPhase[]> = {
-  probe: ["plan", "teach"],
+  probe: ["plan"],
   plan: ["teach"],
   teach: ["practice"],
   practice: [],
@@ -135,6 +148,7 @@ const nextPhases: Record<LessonPhase, readonly LessonPhase[]> = {
 export function transitionPhase(
   state: LessonState,
   phase: LessonPhase,
+  practiceEvidence: "passed-check" | "taught-node" = "passed-check",
 ): { state: LessonState; issues: string[] } {
   const issues: string[] = [];
   if (phase === state.phase) return { state, issues };
@@ -146,14 +160,19 @@ export function transitionPhase(
     issues.push(
       "Before teach, call plan_init with a non-empty acyclic DAG of unique nodeIds and edges.",
     );
-  if (
-    phase === "practice" &&
-    (state.phase !== "teach" ||
+  if (phase === "practice") {
+    const passed = practiceEvidence === "passed-check";
+    const evidence = passed ? state.completedChecks : (state.taughtNodes ?? []);
+    if (
+      state.phase !== "teach" ||
       state.suspended !== undefined ||
-      !state.plan?.nodes.some((node) => node.core && state.completedChecks.includes(node.nodeId)))
-  )
-    issues.push(
-      "Before practice, finish any suspended task and complete an ask_check answer-and-judge loop for at least one core nodeId in teach.",
-    );
+      !state.plan?.nodes.some((node) => node.core && evidence.includes(node.nodeId))
+    )
+      issues.push(
+        passed
+          ? "Before practice, finish any suspended task and complete an ask_check answer-and-judge loop for at least one core nodeId in teach."
+          : "Before practice, post an ask_check for a core nodeId in teach and wait for the learner's next message.",
+      );
+  }
   return { state: issues.length > 0 ? state : { ...state, phase }, issues };
 }

@@ -1,5 +1,6 @@
-import { visibleToolText } from "../tools.js";
-import type { NativeMessage, PersistedMessage } from "../types.js";
+import { failedToolCalls, visibleToolText } from "../tools.js";
+import type { LessonArm, NativeMessage, PersistedMessage } from "../types.js";
+import { handoffSuffix } from "./handoff-sample.js";
 
 export interface EvalTranscriptMessage {
   readonly id: string;
@@ -33,7 +34,9 @@ function userText(message: Extract<NativeMessage, { role: "user" }>): string {
 
 export function projectEvalTranscript(
   records: readonly PersistedMessage[],
+  sampleArm: LessonArm = "S",
 ): EvalTranscriptMessage[] {
+  const failed = failedToolCalls(records);
   const turns: { role: "teacher" | "learner"; text: string }[] = [];
   const append = (role: "teacher" | "learner", text: string) => {
     if (!text) return;
@@ -47,10 +50,19 @@ export function projectEvalTranscript(
       const parts: string[] = [];
       for (const block of message.content) {
         if (block.type === "text") parts.push(block.text);
-        const value = visibleToolText(block);
+        const value =
+          message.stopReason === "aborted" || message.stopReason === "error"
+            ? undefined
+            : visibleToolText(block, failed);
         if (value) parts.push(value);
       }
-      append("teacher", parts.filter(Boolean).join("\n"));
+      const text = parts.filter(Boolean).join("\n");
+      const suffix = handoffSuffix(sampleArm, message);
+      if (text) append("teacher", text + suffix);
+      else if (suffix) {
+        const previous = turns.at(-1);
+        if (previous?.role === "teacher") previous.text += suffix;
+      }
     } else if (message.role === "user") append("learner", userText(message));
   }
 

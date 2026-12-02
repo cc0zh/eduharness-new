@@ -1,16 +1,35 @@
-import { getToolVisibility, visibleToolText } from "../tools.js";
+import { failedToolCalls, getToolVisibility, visibleToolText } from "../tools.js";
 import type {
   ContentBlock,
   JsonValue,
+  LessonArm,
   LessonPhase,
   NativeMessage,
   PersistedMessage,
   SessionRecord,
 } from "../types.js";
+import { handoffSuffix } from "./handoff-sample.js";
+
+type PublicMedia =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
+type PublicCall = {
+  type: "toolCall";
+  id: string;
+  name: string;
+  arguments: Record<string, JsonValue>;
+};
+type XrayRecord = Pick<PersistedMessage, "sessionId" | "messageId" | "seq"> & {
+  message: { timestamp: number } & (
+    | { role: "user"; content: string | PublicMedia[] }
+    | { role: "assistant"; content: (PublicMedia | PublicCall)[] }
+    | { role: "toolResult"; toolCallId: string; toolName: string; content: PublicMedia[] }
+  );
+};
 
 export interface ViewProjection {
   readonly dialogue: readonly { role: "assistant" | "user"; text: string }[];
-  readonly xray: readonly PersistedMessage[];
+  readonly xray: readonly XrayRecord[];
   readonly phase: LessonPhase;
 }
 
@@ -42,14 +61,11 @@ function uniqueRecords(
   });
 }
 
-function cloneValue<T>(value: T): T {
-  if (Array.isArray(value)) return value.map((item) => cloneValue(item)) as T;
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, child]) => [key, cloneValue(child)]),
-    ) as T;
-  }
-  return value;
+function publicMedia(block: ContentBlock): PublicMedia[] {
+  if (block.type === "text") return [{ type: "text", text: block.text }];
+  if (block.type === "image")
+    return [{ type: "image", data: block.data, mimeType: block.mimeType }];
+  return [];
 }
 
 function textFromUser(message: Extract<NativeMessage, { role: "user" }>): string {
@@ -58,19 +74,49 @@ function textFromUser(message: Extract<NativeMessage, { role: "user" }>): string
   return parts.join("\n");
 }
 
-function learnerSafeRecord(record: PersistedMessage): PersistedMessage | undefined {
-  const message = record.message;
-  if (message.role === "toolResult") {
-    if (!getToolVisibility(message.toolName)?.showResult) return undefined;
+function learnerSafeRecord(
+  record: PersistedMessage,
+  failed: ReadonlySet<string>,
+): XrayRecord | undefined {
+  const { message, sessionId, messageId, seq } = record;
+  const envelope = { sessionId, messageId, seq };
+  const { role, timestamp } = message;
+  if (role === "toolResult") {
+    if (message.isError || !getToolVisibility(message.toolName)?.showResult) return undefined;
     return {
-      ...record,
-      message: { ...message, details: undefined, usage: undefined },
+      ...envelope,
+      message: {
+        role,
+        timestamp,
+        toolCallId: message.toolCallId,
+        toolName: message.toolName,
+        content: message.content.flatMap(publicMedia),
+      },
     };
   }
-  if (message.role !== "assistant") return cloneValue(record);
-  const content = message.content.flatMap<ContentBlock>((block): ContentBlock[] => {
-    if (block.type === "text" || block.type === "image") return [block];
-    if (block.type !== "toolCall" || block.argumentsError) return [];
+  if (role === "system") return undefined;
+  if (role === "user")
+    return {
+      ...envelope,
+      message: {
+        role,
+        timestamp,
+        content:
+          typeof message.content === "string"
+            ? message.content
+            : message.content.flatMap(publicMedia),
+      },
+    };
+  const content = message.content.flatMap<PublicMedia | PublicCall>((block) => {
+    if (block.type === "text" || block.type === "image") return publicMedia(block);
+    if (
+      block.type !== "toolCall" ||
+      block.argumentsError ||
+      failed.has(block.id) ||
+      message.stopReason === "aborted" ||
+      message.stopReason === "error"
+    )
+      return [];
     const visibility = getToolVisibility(block.name);
     if (!visibility) return [];
     const visibleArgs: Record<string, JsonValue> = {};
@@ -82,27 +128,26 @@ function learnerSafeRecord(record: PersistedMessage): PersistedMessage | undefin
         typeof value === "string" ||
         (Array.isArray(value) && value.every((item) => typeof item === "string"))
       )
-        visibleArgs[key] = value;
+        visibleArgs[key] = typeof value === "string" ? value : [...value];
     }
     if (Object.keys(visibleArgs).length === 0) return [];
-    return [{ ...block, arguments: visibleArgs }];
+    return [{ type: "toolCall", id: block.id, name: block.name, arguments: visibleArgs }];
   });
   if (content.length === 0) return undefined;
-  return { ...record, message: { ...message, content } };
+  return { ...envelope, message: { role, timestamp, content } };
 }
 
 export function projectView(
   session: SessionRecord,
   records: readonly PersistedMessage[],
+  sampleArm: LessonArm = "S",
 ): ViewProjection {
   const unique = uniqueRecords(records, session.sessionId);
-  const revealed = session.status === "completed";
-  const xray = revealed
-    ? unique.map((record) => cloneValue(record))
-    : unique.flatMap((record) => {
-        const safe = learnerSafeRecord(record);
-        return safe ? [safe] : [];
-      });
+  const failed = failedToolCalls(unique);
+  const xray = unique.flatMap((record) => {
+    const safe = learnerSafeRecord(record, failed);
+    return safe ? [safe] : [];
+  });
   const dialogue: { role: "assistant" | "user"; text: string }[] = [];
 
   for (const { message } of unique) {
@@ -114,10 +159,19 @@ export function projectView(
     const parts: string[] = [];
     for (const block of message.content) {
       if (block.type === "text") parts.push(block.text);
-      const text = visibleToolText(block);
+      const text =
+        message.stopReason === "aborted" || message.stopReason === "error"
+          ? undefined
+          : visibleToolText(block, failed);
       if (text) parts.push(text);
     }
-    if (parts.length > 0) dialogue.push({ role: "assistant", text: parts.join("\n") });
+    const suffix = handoffSuffix(sampleArm, message);
+    const text = parts.join("\n");
+    if (!text && suffix) {
+      const previous = dialogue.at(-1);
+      if (previous?.role === "assistant" && previous.text) previous.text += suffix;
+    }
+    if (parts.length > 0) dialogue.push({ role: "assistant", text: text + (text ? suffix : "") });
   }
 
   const strict: { role: "assistant" | "user"; text: string }[] = [];

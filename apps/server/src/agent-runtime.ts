@@ -1,5 +1,5 @@
 import { Agent, type AgentTool, type StreamFn } from "@earendil-works/pi-agent-core";
-import type { Api, Message, Model, UserMessage } from "@earendil-works/pi-ai";
+import type { Api, Message, Model, ThinkingLevel, UserMessage } from "@earendil-works/pi-ai";
 import {
   applyCheckTransition,
   type CheckEvent,
@@ -12,13 +12,16 @@ import {
   transitionPhase,
   validatePlan,
 } from "../../../packages/core/src/index.js";
+import { verifyCalculation } from "./calculation.js";
 import type { Arm, PendingQuestion } from "./session-store.js";
+
+export type ToolDefinition = Omit<AgentTool, "execute">;
 
 export interface TeacherConfig {
   arm: Arm;
   systemPrefix: string;
   dynamicTail(state: unknown): string;
-  tools: AgentTool[];
+  tools: readonly ToolDefinition[];
   maskEnabled: boolean;
   suspensionEnabled: boolean;
   committedKeyEnabled: boolean;
@@ -28,6 +31,12 @@ export interface ServerRuntime {
   teacher(arm: Arm): TeacherConfig;
   model: Model<Api>;
   streamFn: StreamFn;
+  thinkingLevel?: ThinkingLevel;
+  /** Only an isolated experiment host marks its own cancellations as injections. */
+  abortExperiment?: boolean;
+  /** Observer for an executing tool; the live harness can hold one call for a disconnect. */
+  onToolExecuting?(toolCallId: string, toolName: string): void | Promise<void>;
+  onRunError?(runId: string, error: unknown): void;
   /** Optional trusted, structured judgment. Undefined is not a judgment. */
   judgeAnswer?(question: NonNullable<LessonState["suspended"]>): boolean | undefined;
 }
@@ -39,15 +48,115 @@ export function createRunAgent(
   streamFn: StreamFn,
   history: NativeMessage[],
   initialLesson: LessonState,
+  thinkingLevel?: ThinkingLevel,
+  onToolExecuting?: ServerRuntime["onToolExecuting"],
+  alreadyCommitted?: (toolCallId: string) => boolean,
 ) {
-  const tools = teacher.tools.map((tool) =>
-    teacher.suspensionEnabled && isQuestion(tool.name)
-      ? { ...tool, executionMode: "sequential" as const }
-      : tool,
-  );
-  let lesson = initialLesson;
+  let lesson = { ...initialLesson, turnsInPhase: (initialLesson.turnsInPhase ?? 0) + 1 };
   let pending: PendingQuestion | undefined;
   let injectedTail: UserMessage | undefined;
+  // An admitted learner message is already durable when Runs creates the agent.
+  // Count only native user rows, never provider continuations or the request-only tail.
+  const studentTurn = teacher.suspensionEnabled
+    ? 0
+    : history.filter((message) => message.role === "user").length;
+
+  function suspend(name: PendingQuestion["toolName"], id: string, args: unknown) {
+    if (alreadyCommitted?.(id)) throw new Error("Question toolCallId was already committed.");
+    const event = { ...(args as object), type: name } as Extract<CheckEvent, { type: typeof name }>;
+    const next = applyCheckTransition(lesson, event);
+    if (next === lesson || !next.suspended) throw new Error("Cannot open another question now.");
+    lesson = {
+      ...next,
+      turnsInPhase: lesson.turnsInPhase,
+      ...(teacher.committedKeyEnabled
+        ? {}
+        : {
+            committedKey: lesson.committedKey,
+            suspended: { ...next.suspended, committedKey: "" },
+          }),
+    };
+    pending = { toolName: name, toolCallId: id };
+    return { ...result("Awaiting learner input."), terminate: true };
+  }
+
+  const handlers: Record<string, (id: string, args: unknown) => ReturnType<typeof result>> = {
+    plan_init: (_id, args) => {
+      const plan = args as PlanGraph;
+      const issues = validatePlan(plan);
+      if (issues.length) throw new Error(issues.join(" "));
+      lesson = {
+        ...lesson,
+        plan,
+        ...(lesson.taughtNodes ? { taughtNodes: [] } : {}),
+        ...(lesson.postedTeachChecks ? { postedTeachChecks: [] } : {}),
+      };
+      return result("Plan recorded.");
+    },
+    // The public board text is the durable native tool call's text argument.
+    update_board: () => result("Board updated."),
+    calc_verify: (_id, args) => {
+      const { expression, expected } = args as { expression: string; expected: string };
+      return result(JSON.stringify(verifyCalculation(expression, expected)));
+    },
+    transition_phase: (_id, args) => {
+      const { phase, checkPassed } = args as { phase: LessonPhase; checkPassed?: boolean };
+      let proposed: LessonState = lesson;
+      if (
+        checkPassed !== undefined &&
+        lesson.suspended?.kind === "ask_check" &&
+        lesson.suspended.answer !== undefined
+      ) {
+        proposed = applyCheckTransition(lesson, { type: "judge", correct: checkPassed });
+      }
+      if (!teacher.suspensionEnabled && lesson.phase === "teach" && phase === "practice") {
+        proposed = {
+          ...lesson,
+          taughtNodes: (lesson.postedTeachChecks ?? [])
+            .filter((check) => check.studentTurn < studentTurn)
+            .map((check) => check.nodeId),
+        };
+      }
+      const transition = transitionPhase(
+        proposed,
+        phase,
+        teacher.suspensionEnabled ? "passed-check" : "taught-node",
+      );
+      if (transition.issues.length) throw new Error(transition.issues.join(" "));
+      lesson = {
+        ...transition.state,
+        turnsInPhase: lesson.phase === phase ? lesson.turnsInPhase : 0,
+      };
+      return result(`Phase: ${phase}.`);
+    },
+    ask_check: (id, args) => {
+      if (teacher.suspensionEnabled) return suspend("ask_check", id, args);
+      const { nodeId, stem } = args as { nodeId: string; stem: string };
+      const posted = lesson.postedTeachChecks ?? [];
+      if (
+        lesson.phase === "teach" &&
+        stem.trim() &&
+        lesson.plan?.nodes.some((node) => node.core && node.nodeId === nodeId) &&
+        !posted.some((check) => check.nodeId === nodeId)
+      )
+        lesson = { ...lesson, postedTeachChecks: [...posted, { nodeId, studentTurn }] };
+      return result("Question posted.");
+    },
+    pose_problem: (id, args) =>
+      teacher.suspensionEnabled ? suspend("pose_problem", id, args) : result("Question posted."),
+  };
+  const tools: AgentTool[] = teacher.tools.map((tool) => ({
+    ...tool,
+    ...(teacher.suspensionEnabled && isQuestion(tool.name) ? { executionMode: "sequential" } : {}),
+    async execute(id, args, signal) {
+      signal?.throwIfAborted();
+      const handler = Object.hasOwn(handlers, tool.name) ? handlers[tool.name] : undefined;
+      if (!handler) throw new Error(`Teacher tool '${tool.name}' has no bound runtime handler.`);
+      await onToolExecuting?.(id, tool.name);
+      signal?.throwIfAborted();
+      return handler(id, args);
+    },
+  }));
 
   const agent = new Agent({
     sessionId,
@@ -55,6 +164,7 @@ export function createRunAgent(
       systemPrompt: teacher.systemPrefix,
       tools,
       model,
+      thinkingLevel: thinkingLevel ?? "off",
       // The SQLite transcript stores only native messages; pi owns the provider transcript.
       messages: toLlmMessages(history) as Message[],
     },
@@ -71,7 +181,7 @@ export function createRunAgent(
       if (injectedTail) messages.push(injectedTail);
       return { context: { ...context, messages } };
     },
-    beforeToolCall: async ({ assistantMessage, toolCall }) => {
+    beforeToolCall: async ({ assistantMessage, toolCall, args }) => {
       const calls = assistantMessage.content.flatMap((block) =>
         block.type === "toolCall" ? [{ toolCallId: block.id, name: block.name }] : [],
       );
@@ -79,44 +189,13 @@ export function createRunAgent(
         return { block: true, reason: "Wait for the learner's answer.", terminate: true };
       }
       if (!teacher.maskEnabled) return;
-      const decision = decideToolCall(lesson, toolCall.name, {
-        calls,
-        currentCallId: toolCall.id,
-        suspendedCallId: pending?.toolCallId,
-      });
+      const decision = decideToolCall(
+        lesson,
+        toolCall.name,
+        { calls, currentCallId: toolCall.id, suspendedCallId: pending?.toolCallId },
+        args as Record<string, unknown>,
+      );
       if (!decision.allowed) return { block: true, reason: decision.message, terminate: !!pending };
-    },
-    afterToolCall: async ({ toolCall, args, isError }, signal) => {
-      if (signal?.aborted || isError) return;
-      const { name, id } = toolCall;
-      if (teacher.suspensionEnabled && isQuestion(name)) {
-        const event = Object.assign({}, args, { type: name }) as Extract<
-          CheckEvent,
-          { type: typeof name }
-        >;
-        const next = applyCheckTransition(lesson, event);
-        if (next === lesson || !next.suspended) return denied("Cannot open another question now.");
-        lesson = teacher.committedKeyEnabled
-          ? next
-          : {
-              ...next,
-              committedKey: lesson.committedKey,
-              suspended: { ...next.suspended, committedKey: "" },
-            };
-        pending = { toolName: name, toolCallId: id };
-        return { terminate: true };
-      }
-      if (teacher.maskEnabled && name === "plan_init") {
-        const plan = args as PlanGraph;
-        const issues = validatePlan(plan);
-        if (issues.length) return denied(issues.join(" "));
-        lesson = { ...lesson, plan };
-      }
-      if (teacher.maskEnabled && name === "transition_phase") {
-        const transition = transitionPhase(lesson, (args as { phase: LessonPhase }).phase);
-        if (transition.issues.length) return denied(transition.issues.join(" "));
-        lesson = transition.state;
-      }
     },
     finishTurn: (_turn, signal) => (pending || signal?.aborted ? { action: "end" } : undefined),
   });
@@ -128,6 +207,6 @@ function isQuestion(name: string): name is PendingQuestion["toolName"] {
   return name === "ask_check" || name === "pose_problem";
 }
 
-function denied(text: string) {
-  return { isError: true, content: [{ type: "text" as const, text }] };
+function result(text: string) {
+  return { content: [{ type: "text" as const, text }], details: undefined, terminate: false };
 }
