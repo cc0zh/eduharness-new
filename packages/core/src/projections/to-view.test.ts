@@ -66,6 +66,7 @@ const assistant: NativeMessage = {
       name: "transition_phase",
       arguments: { phase: "teach" },
     },
+    { type: "thinking", thinking: "the answer is KEY42, rubric RUBRICX" },
   ],
   api: "openai-completions",
   provider: "openai",
@@ -103,6 +104,7 @@ describe("projectView", () => {
       false,
     );
     expect(JSON.stringify(result)).not.toContain("private-answer");
+    expect(JSON.stringify(result)).not.toMatch(/KEY42|RUBRICX/);
     expect(JSON.stringify(result)).not.toContain("pose-answer");
     expect(JSON.stringify(result)).not.toContain("private-rubric");
     expect(result.dialogue.some((entry) => entry.text.includes("2/3"))).toBe(false);

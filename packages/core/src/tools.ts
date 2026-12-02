@@ -1,4 +1,5 @@
 import { StringEnum } from "@earendil-works/pi-ai/utils/string-enum";
+import type { ContentBlock } from "./types.js";
 
 type StaticTool = {
   readonly name: string;
@@ -127,6 +128,30 @@ const toolDefinitions = [
     },
   },
 ] satisfies readonly StaticTool[];
+
+type ToolVisibility = {
+  readonly textField?: string;
+  readonly xrayFields?: readonly string[];
+  readonly showResult?: boolean;
+};
+
+const toolVisibility: Readonly<Record<string, ToolVisibility | undefined>> = deepFreeze({
+  ask_check: { textField: "stem", xrayFields: ["nodeId", "questionType", "misconceptionTargets"] },
+  calc_verify: { xrayFields: ["expression"] },
+  pose_problem: { textField: "transferContext" },
+  update_board: { textField: "text", showResult: true },
+});
+
+export function getToolVisibility(name: string): ToolVisibility | undefined {
+  return Object.hasOwn(toolVisibility, name) ? toolVisibility[name] : undefined;
+}
+
+export function visibleToolText(block: ContentBlock): string | undefined {
+  if (block.type !== "toolCall" || block.argumentsError) return undefined;
+  const field = getToolVisibility(block.name)?.textField;
+  const value = field === undefined ? undefined : block.arguments[field];
+  return typeof value === "string" ? value : undefined;
+}
 
 export const staticTools: readonly StaticTool[] = deepFreeze(toolDefinitions);
 

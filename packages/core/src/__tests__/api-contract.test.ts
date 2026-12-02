@@ -19,9 +19,10 @@ import type {
   Usage,
 } from "@earendil-works/pi-ai";
 import type { OPENAI_COMPLETIONS_REASONING_FIELDS } from "@earendil-works/pi-ai/api/openai-completions-reasoning";
-import type { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
+import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
 import { StringEnum } from "@earendil-works/pi-ai/utils/string-enum";
-import { expectTypeOf, test } from "vitest";
+import { expect, expectTypeOf, test } from "vitest";
+import { toLlmMessages } from "../projections/to-llm.js";
 import type { NativeMessage, UsageRecord } from "../types.js";
 
 type Equal<Left, Right> =
@@ -109,4 +110,52 @@ test("pi SDK contracts remain anchored to the installed declarations", () => {
     Parameters<NonNullable<AgentOptions["beforeToolCall"]>>[0]
   >().toEqualTypeOf<BeforeToolCallContext>();
   expectTypeOf<StopReason>().toMatchTypeOf<"aborted" | string>();
+});
+
+test("an aborted persisted call stays self-consistent after pi drops the interrupted turn", () => {
+  const usage: UsageRecord = {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  const next: Message = { role: "user", timestamp: 3, content: "Continue the lesson." };
+  const history: Message[] = [
+    {
+      role: "assistant",
+      timestamp: 1,
+      content: [
+        { type: "toolCall", id: "suspended", name: "ask_check", arguments: { stem: "Why?" } },
+      ],
+      api: "openai-completions",
+      provider: "openai",
+      model: "source-model",
+      usage,
+      stopReason: "aborted",
+    },
+    {
+      role: "toolResult",
+      timestamp: 2,
+      toolCallId: "suspended",
+      toolName: "ask_check",
+      content: [{ type: "text", text: "interrupted" }],
+      isError: true,
+    },
+    next,
+  ];
+  const model: Model<"openai-completions"> = {
+    provider: "openai",
+    api: "openai-completions",
+    id: "target-model",
+    name: "Test model",
+    baseUrl: "https://example.invalid",
+    input: ["text"],
+    reasoning: false,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 8192,
+    maxTokens: 1024,
+  };
+  expect(transformMessages(toLlmMessages(history) as Message[], model)).toEqual([next]);
 });

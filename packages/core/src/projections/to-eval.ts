@@ -1,3 +1,4 @@
+import { visibleToolText } from "../tools.js";
 import type { NativeMessage, PersistedMessage } from "../types.js";
 
 export interface EvalTranscriptMessage {
@@ -30,23 +31,6 @@ function userText(message: Extract<NativeMessage, { role: "user" }>): string {
     .join("\n");
 }
 
-function stringArgument(
-  block: Extract<NativeMessage, { role: "assistant" }>["content"][number],
-): string | undefined {
-  if (block.type !== "toolCall" || block.argumentsError) return undefined;
-  const key =
-    block.name === "update_board"
-      ? "text"
-      : block.name === "ask_check"
-        ? "stem"
-        : block.name === "pose_problem"
-          ? "transferContext"
-          : undefined;
-  if (!key) return undefined;
-  const value = block.arguments[key];
-  return typeof value === "string" ? value : undefined;
-}
-
 export function projectEvalTranscript(
   records: readonly PersistedMessage[],
 ): EvalTranscriptMessage[] {
@@ -63,7 +47,7 @@ export function projectEvalTranscript(
       const parts: string[] = [];
       for (const block of message.content) {
         if (block.type === "text") parts.push(block.text);
-        const value = stringArgument(block);
+        const value = visibleToolText(block);
         if (value) parts.push(value);
       }
       append("teacher", parts.filter(Boolean).join("\n"));

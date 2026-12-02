@@ -1,3 +1,4 @@
+import { getToolVisibility, visibleToolText } from "../tools.js";
 import type {
   ContentBlock,
   JsonValue,
@@ -57,27 +58,10 @@ function textFromUser(message: Extract<NativeMessage, { role: "user" }>): string
   return parts.join("\n");
 }
 
-function visibleToolText(
-  name: string,
-  args: Readonly<Record<string, JsonValue>>,
-): string | undefined {
-  const key =
-    name === "update_board"
-      ? "text"
-      : name === "ask_check"
-        ? "stem"
-        : name === "pose_problem"
-          ? "transferContext"
-          : undefined;
-  if (!key) return undefined;
-  const value = args[key];
-  return typeof value === "string" ? value : undefined;
-}
-
 function learnerSafeRecord(record: PersistedMessage): PersistedMessage | undefined {
   const message = record.message;
   if (message.role === "toolResult") {
-    if (message.toolName !== "update_board") return undefined;
+    if (!getToolVisibility(message.toolName)?.showResult) return undefined;
     return {
       ...record,
       message: { ...message, details: undefined, usage: undefined },
@@ -85,21 +69,21 @@ function learnerSafeRecord(record: PersistedMessage): PersistedMessage | undefin
   }
   if (message.role !== "assistant") return cloneValue(record);
   const content = message.content.flatMap<ContentBlock>((block): ContentBlock[] => {
-    if (block.type !== "toolCall") return [block];
-    if (block.argumentsError) return [];
+    if (block.type === "text" || block.type === "image") return [block];
+    if (block.type !== "toolCall" || block.argumentsError) return [];
+    const visibility = getToolVisibility(block.name);
+    if (!visibility) return [];
     const visibleArgs: Record<string, JsonValue> = {};
-    if (block.name === "update_board" && typeof block.arguments.text === "string")
-      visibleArgs.text = block.arguments.text;
-    if (block.name === "ask_check") {
-      for (const key of ["nodeId", "questionType", "stem", "misconceptionTargets"] as const) {
-        const value = block.arguments[key];
-        if (value !== undefined) visibleArgs[key] = value;
-      }
+    const text = visibleToolText(block);
+    if (visibility.textField && text !== undefined) visibleArgs[visibility.textField] = text;
+    for (const key of visibility.xrayFields ?? []) {
+      const value = block.arguments[key];
+      if (
+        typeof value === "string" ||
+        (Array.isArray(value) && value.every((item) => typeof item === "string"))
+      )
+        visibleArgs[key] = value;
     }
-    if (block.name === "pose_problem" && typeof block.arguments.transferContext === "string")
-      visibleArgs.transferContext = block.arguments.transferContext;
-    if (block.name === "calc_verify" && typeof block.arguments.expression === "string")
-      visibleArgs.expression = block.arguments.expression;
     if (Object.keys(visibleArgs).length === 0) return [];
     return [{ ...block, arguments: visibleArgs }];
   });
@@ -130,10 +114,8 @@ export function projectView(
     const parts: string[] = [];
     for (const block of message.content) {
       if (block.type === "text") parts.push(block.text);
-      if (block.type === "toolCall" && !block.argumentsError) {
-        const value = visibleToolText(block.name, block.arguments);
-        if (value) parts.push(value);
-      }
+      const text = visibleToolText(block);
+      if (text) parts.push(text);
     }
     if (parts.length > 0) dialogue.push({ role: "assistant", text: parts.join("\n") });
   }
