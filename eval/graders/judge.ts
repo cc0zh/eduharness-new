@@ -20,6 +20,7 @@ import {
 import { evidenceCatalog } from "./passages.js";
 import { buildBinaryJudgePrompt } from "./prompts.js";
 
+// Engineering trials only; the preregistered judge has its own configuration.
 export const JUDGE_MODEL = "qwen/qwen3.5-flash-02-23";
 const MAX_OUTPUT = 1536;
 
@@ -141,7 +142,7 @@ export type GradedLesson = { judgements: Judgements; transferV2: Judgement };
 export function createJudge(apiKey: string) {
   const models = createModels();
   models.setProvider(openrouterProvider());
-  const model = models.getModel("openrouter", JUDGE_MODEL);
+  const model = models.getModel("openrouter", process.env.EVAL_JUDGE_MODEL?.trim() || JUDGE_MODEL);
   if (!model) throw new Error("Configured judge is missing from the pi-ai registry.");
   return {
     model,

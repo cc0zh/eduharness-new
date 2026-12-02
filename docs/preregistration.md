@@ -745,3 +745,34 @@ R 呼应 `STUBBORN_PERSONA` 与教学宪法的对照表做法，只描述换表�
   }
 }
 ```
+
+## v1.3 修订记录（2026-12-02T20:36:17+08:00）
+
+本次修订发生在首个正式 dev 跑批前。仅变更以下两项，其余 v1.2 约定不变；阈值、样本量、主终点公式与 M0/P0 门控不变。
+
+1. **R 维纯描述性。** `representation_pivot`（R0–R2）仍独立判分，单列有效题数、不可判定和锚点违规；不影响单课有效性、L0 绝对通过率或 `cleanTransferPass`。S 臂 dev 的 L0 汇总仅取 M/P/V 核心 10 题（反转 `M3/P1/P3`）的适用且可判定项，绝对通过率仍要求 ≥ 70%；V（`V1/V2`）仍要求 ≥ 60%。单课不可判定占比仅计核心适用项（含不可判定项）；超过 10% 按既有作废、缺配对与技术重跑纪律处理。只有明确门控 N/A 才扣除，缺判不是 N/A。
+2. **工程裁判未校准。** 既有六节公开课上，Qwen3.5 Flash 有 16 条锚点违规（8 条角色错引），Gemini 3 Flash Preview 有 25 条（角色错引 0，未知或畸形编号 8）；不同失败模式均未达到校准目标。工程试跑保留原 Qwen 默认，不为此继续重判；详见 [工程试跑记录](../eval/README.md)。`runConfiguration.mainJudge` 沿用 v1.2 所列候选，状态为待校准。正式主裁判推迟到真题 dev 阶段，须用强模型另行校准，并在首个正式 dev 跑批前登记实际配置与校准证据；工程试跑不构成该证据。
+
+## v1.3 机器契约增量
+
+仅以下字段覆盖 v1.2；对象中的其余字段继承 v1.2。R 维仍列于 `judgeProtocol.descriptiveDimensions`，核心维为其余活跃维度。
+
+```json preregistration-delta-v1.3
+{
+  "version": "1.3",
+  "revisedAt": "2026-12-02T20:36:17+08:00",
+  "runConfiguration": {
+    "mainJudge": {
+      "calibrationStatus": "pending",
+      "calibrateAndRegisterBefore": "first-dev-batch"
+    }
+  },
+  "successCriteria": {
+    "L0": {
+      "rubricItemCount": 10,
+      "absolutePassDenominator": "applicable-and-judgeable-core-items",
+      "lessonIndeterminateDenominator": "applicable-core-items-including-unjudgeable"
+    }
+  }
+}
+```

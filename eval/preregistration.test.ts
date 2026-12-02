@@ -5,18 +5,18 @@ import { rubricItems } from "../packages/core/src/rubric/items.js";
 import { preregistration } from "./preregistration.js";
 import { exactMcNemar } from "./scripts/statistics.js";
 
-const markdown = readFileSync(
-  new URL("../docs/preregistration.md", import.meta.url),
-  "utf8",
-).replaceAll("\r\n", "\n");
+const markdown = readFileSync(new URL("../docs/preregistration.md", import.meta.url), "utf8");
 const success = readFileSync(new URL("../docs/success.md", import.meta.url), "utf8");
 const revisionHeading = `## v${preregistration.version} 修订记录（${preregistration.revisedAt}）`;
 const legacyStart = markdown.indexOf("\n## v1.1 修订记录（2026-12-02T13:41:23+08:00）") + 1;
-const revisionStart = markdown.indexOf(`\n${revisionHeading}`) + 1;
-const contractStart = markdown.indexOf(`\n## v${preregistration.version} 机器契约`);
+const revisionStart = markdown.indexOf("\n## v1.2 修订记录（") + 1;
+const contractStart = markdown.indexOf("\n## v1.2 机器契约");
+const amendmentStart = markdown.indexOf(`\n${revisionHeading}`);
+const amendmentContract = markdown.indexOf("\n## v1.3 机器契约增量");
 const legacyRevision = markdown.slice(legacyStart, revisionStart);
 const activeRevision = markdown.slice(revisionStart, contractStart);
 const revision = markdown.slice(legacyStart, contractStart);
+const amendment = markdown.slice(amendmentStart, amendmentContract);
 const percent = (value: number) => `${value * 100}%`;
 
 describe("preregistration source", () => {
@@ -32,7 +32,7 @@ describe("preregistration source", () => {
     expect(legacyStart).toBeGreaterThan(endIndex);
     expect(revisionStart).toBeGreaterThan(legacyStart);
     expect(contractStart).toBeGreaterThan(revisionStart);
-    // UTF-8, LF-normalized above: exclude both marker lines but keep the last LF of v1.
+    // UTF-8/LF: exclude both marker lines but keep the last LF of v1.
     const v1 = markdown.slice(beginIndex + begin.length, endIndex + 1);
     // Compare to the SHA-256 of the Git blob content at 7de8df7 (PR #1).
     expect(createHash("sha256").update(v1, "utf8").digest("hex")).toBe(
@@ -48,13 +48,52 @@ describe("preregistration source", () => {
     );
   });
 
-  it("keeps the human-readable protocol block identical to the machine-readable contract", () => {
-    expect(preregistration.version).toBe("1.2");
-    const match = markdown.match(/```json preregistration-data-v1\.2\n([\s\S]*?)\n```\s*$/);
-    expect(match, "docs/preregistration.md needs its locked v1.2 JSON block").not.toBeNull();
-    if (!match) throw new Error("missing v1.2 preregistration JSON block");
-    expect(match.index).toBeGreaterThan(contractStart);
-    expect(JSON.parse(match[1])).toEqual(preregistration);
+  it("preserves the v1.2 amendment and machine block byte-for-byte", () => {
+    expect(amendmentStart).toBeGreaterThan(contractStart);
+    expect(amendmentContract).toBeGreaterThan(amendmentStart);
+    expect(
+      createHash("sha256").update(markdown.slice(revisionStart, amendmentStart)).digest("hex"),
+    ).toBe("9eb501da7a9556af62b50271171207a88c6292c88851cc0bea11ac7da56fe7b8");
+  });
+
+  it("applies only the registered v1.3 delta to the untouched v1.2 machine contract", () => {
+    expect(preregistration.version).toBe("1.3");
+    const previous = markdown
+      .slice(contractStart, amendmentStart)
+      .match(/```json preregistration-data-v1\.2\n([\s\S]*?)\n```/);
+    const delta = markdown
+      .slice(amendmentContract)
+      .match(/```json preregistration-delta-v1\.3\n([\s\S]*?)\n```\s*$/);
+    if (!previous || !delta) throw new Error("missing preregistration machine contract or delta");
+    const v12 = JSON.parse(previous[1]);
+    const v13 = JSON.parse(delta[1]);
+    expect(v13).toEqual({
+      version: "1.3",
+      revisedAt: preregistration.revisedAt,
+      runConfiguration: {
+        mainJudge: { calibrationStatus: "pending", calibrateAndRegisterBefore: "first-dev-batch" },
+      },
+      successCriteria: {
+        L0: {
+          rubricItemCount: 10,
+          absolutePassDenominator: "applicable-and-judgeable-core-items",
+          lessonIndeterminateDenominator: "applicable-core-items-including-unjudgeable",
+        },
+      },
+    });
+    expect(preregistration).toEqual({
+      ...v12,
+      ...v13,
+      runConfiguration: {
+        ...v12.runConfiguration,
+        mainJudge: { ...v12.runConfiguration.mainJudge, ...v13.runConfiguration.mainJudge },
+      },
+      successCriteria: {
+        ...v12.successCriteria,
+        L0: { ...v12.successCriteria.L0, ...v13.successCriteria.L0 },
+      },
+    });
+    expect(amendment).toContain("首个正式 dev 跑批前登记实际配置与校准证据");
   });
 
   it("keeps the active prose and contract on the original decision thresholds", () => {
@@ -211,7 +250,7 @@ describe("preregistration source", () => {
 
   it("keeps the numeric L0/L1 success criteria in both documents", () => {
     const { L0, L1 } = preregistration.successCriteria;
-    for (const doc of [success, activeRevision]) {
+    for (const doc of [success, amendment]) {
       expect(doc).toContain(`${L0.rubricItemCount} 题`);
       expect(doc).toContain(`≥ ${percent(L0.rubricPassRateMin)}`);
       expect(doc).toContain(`≥ ${percent(L0.vPassRateMin)}`);
@@ -220,12 +259,12 @@ describe("preregistration source", () => {
       expect(doc).toContain(`\`${L0.vItemIds.join("/")}\``);
     }
     expect(L0).toMatchObject({
-      rubricItemCount: 13,
+      rubricItemCount: 10,
       rubricPassRateMin: 0.7,
       vPassRateMin: 0.6,
       perLessonIndeterminateMax: 0.1,
-      absolutePassDenominator: "applicable-and-judgeable-active-items",
-      lessonIndeterminateDenominator: "applicable-active-items-including-unjudgeable",
+      absolutePassDenominator: "applicable-and-judgeable-core-items",
+      lessonIndeterminateDenominator: "applicable-core-items-including-unjudgeable",
       zeroTolerance: ["structuredAnswerLeak", "P1"],
     });
     expect(L0).not.toHaveProperty("a2DescriptiveOnly");
@@ -306,7 +345,7 @@ describe("preregistration source", () => {
     const itemsFor = (dimension: string) =>
       rubricItems.filter((item) => item.dimension === dimension).map((item) => item.itemId);
     expect(activeItemIds).toEqual(activeDimensions.flatMap(itemsFor));
-    expect(activeItemIds).toHaveLength(preregistration.successCriteria.L0.rubricItemCount);
+    expect(activeItemIds).toHaveLength(13);
     expect(Object.keys(excludedDimensions).sort()).toEqual([
       "agency_handoff",
       "support_escalation_and_fading",
@@ -318,9 +357,10 @@ describe("preregistration source", () => {
       falseAnchorMayBeNull: true,
       anchorKinds: ["whole-message", "contiguous-sentence-span-within-message"],
     });
-    expect(
-      activeDimensions.filter((id) => id !== "representation_pivot").flatMap(itemsFor),
-    ).toHaveLength(10);
+    const descriptive = new Set<string>(judgeProtocol.descriptiveDimensions);
+    expect(activeDimensions.filter((id) => !descriptive.has(id)).flatMap(itemsFor)).toHaveLength(
+      preregistration.successCriteria.L0.rubricItemCount,
+    );
     for (const d of activeDimensions) {
       expect(activeRevision).toContain(`\`${d}\` | ${itemsFor(d).join("、")}`);
     }
