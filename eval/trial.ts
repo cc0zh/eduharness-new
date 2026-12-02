@@ -20,6 +20,8 @@ export type Lesson = {
   stop: "transfer_answered" | "round_limit" | "budget" | "technical_failure";
   rounds: number;
   transcript: EvalTranscriptMessage[];
+  rejectedTools?: { ask_check: number; pose_problem: number };
+  stages?: string[];
 };
 
 export function isPersona(value: unknown): value is Persona {
