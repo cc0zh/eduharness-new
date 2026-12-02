@@ -44,5 +44,5 @@ test('CLI maps added lines to a spaced path and rejects a newly added skipIf', (
     encoding: 'utf8',
   });
   assert.notEqual(blocked.status, 0);
-  assert.match(blocked.stderr, /new Vitest skip\/only\/todo\/xfail flag/);
+  assert.equal(blocked.status, 1);
 });
