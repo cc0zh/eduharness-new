@@ -13,6 +13,7 @@ export interface PlanGraph {
 
 export interface LessonState {
   readonly phase: LessonPhase;
+  readonly turnsInPhase?: number;
   readonly plan?: PlanGraph;
   readonly completedChecks: readonly string[];
   readonly suspended?: {
@@ -40,6 +41,7 @@ export type CheckEvent =
     }
   | {
       readonly type: "pose_problem";
+      readonly nodeId: string;
       readonly transferContext: string;
       readonly rubric: string;
       readonly committedKey: string;
@@ -96,6 +98,7 @@ export function applyCheckTransition(state: LessonState, event: CheckEvent): Les
       ...state,
       suspended: {
         kind: "pose_problem",
+        nodeId: event.nodeId,
         prompt: event.transferContext,
         rubric: event.rubric,
         committedKey: event.committedKey,

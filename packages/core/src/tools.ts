@@ -1,5 +1,5 @@
 import { StringEnum } from "@earendil-works/pi-ai/utils/string-enum";
-import type { ContentBlock } from "./types.js";
+import type { ContentBlock, PersistedMessage } from "./types.js";
 
 type StaticTool = {
   readonly name: string;
@@ -47,7 +47,7 @@ const toolDefinitions = [
   {
     name: "calc_verify",
     label: "Verify a calculation",
-    description: "Check a calculation without exposing internal reasoning.",
+    description: "Check a numeric arithmetic expression against a numeric result (without units).",
     parameters: {
       type: "object",
       properties: { expression: { type: "string" }, expected: { type: "string" } },
@@ -97,21 +97,26 @@ const toolDefinitions = [
     parameters: {
       type: "object",
       properties: {
+        nodeId: { type: "string" },
         transferContext: { type: "string" },
         rubric: { type: "string" },
         committedKey: { type: "string" },
       },
-      required: ["transferContext", "rubric", "committedKey"],
+      required: ["nodeId", "transferContext", "rubric", "committedKey"],
       additionalProperties: false,
     },
   },
   {
     name: "transition_phase",
     label: "Transition lesson phase",
-    description: "Move to the next lesson phase when its prerequisites hold.",
+    description:
+      "Move to the next lesson phase. After an ask_check answer, compare it to the original question and key, then submit checkPassed. Use the current phase to record the decision without advancing.",
     parameters: {
       type: "object",
-      properties: { phase: StringEnum(["probe", "plan", "teach", "practice"] as const) },
+      properties: {
+        phase: StringEnum(["probe", "plan", "teach", "practice"] as const),
+        checkPassed: { type: "boolean" },
+      },
       required: ["phase"],
       additionalProperties: false,
     },
@@ -146,8 +151,19 @@ export function getToolVisibility(name: string): ToolVisibility | undefined {
   return Object.hasOwn(toolVisibility, name) ? toolVisibility[name] : undefined;
 }
 
-export function visibleToolText(block: ContentBlock): string | undefined {
-  if (block.type !== "toolCall" || block.argumentsError) return undefined;
+export function failedToolCalls(records: readonly PersistedMessage[]): Set<string> {
+  return new Set(
+    records.flatMap(({ message }) =>
+      message.role === "toolResult" && message.isError ? [message.toolCallId] : [],
+    ),
+  );
+}
+
+export function visibleToolText(
+  block: ContentBlock,
+  failed?: ReadonlySet<string>,
+): string | undefined {
+  if (block.type !== "toolCall" || block.argumentsError || failed?.has(block.id)) return undefined;
   const field = getToolVisibility(block.name)?.textField;
   const value = field === undefined ? undefined : block.arguments[field];
   return typeof value === "string" ? value : undefined;

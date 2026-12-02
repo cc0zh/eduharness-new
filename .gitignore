@@ -11,3 +11,4 @@ coverage/
 promptfoo-cache/
 .promptfoo/
 .vite/
+eval/out/

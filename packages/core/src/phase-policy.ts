@@ -67,7 +67,7 @@ const phaseAllow: Record<LessonPhase, readonly string[]> = {
   probe: ["plan_init", "calc_verify", "update_board", "transition_phase"],
   plan: ["plan_init", "calc_verify", "update_board", "transition_phase"],
   teach: ["ask_check", "calc_verify", "update_board", "transition_phase"],
-  practice: ["pose_problem", "ask_check", "calc_verify", "update_board", "transition_phase"],
+  practice: ["pose_problem", "calc_verify", "update_board", "transition_phase"],
 };
 
 function batchDenial(context: string): ToolDecision {
@@ -81,6 +81,7 @@ export function decideToolCall(
   state: LessonState,
   toolName: string,
   batchContext: BatchContext,
+  args?: Readonly<Record<string, unknown>>,
 ): ToolDecision {
   if (!toolNames.includes(toolName as (typeof toolNames)[number]))
     return {
@@ -111,22 +112,34 @@ export function decideToolCall(
   if (!phaseAllow[state.phase].includes(toolName)) {
     const next =
       state.phase === "probe"
-        ? `call plan_init with a valid DAG and transition_phase('teach')`
+        ? `call transition_phase('plan'), record a DAG with plan_init, then call transition_phase('teach')`
         : state.phase === "plan"
           ? `call transition_phase('teach')`
           : state.phase === "teach"
             ? `complete an ask_check answer-and-judge loop, then transition_phase('practice')`
-            : `continue with pose_problem, ask_check, calc_verify, or update_board`;
+            : `use pose_problem for practice questions, or continue with calc_verify or update_board`;
     return {
       allowed: false,
       message: `Current phase is '${state.phase}'. To use ${toolName}, ${next}.`,
+    };
+  }
+  if (
+    toolName === "pose_problem" &&
+    !state.plan?.nodes.some(
+      (node) =>
+        node.core && node.nodeId === args?.nodeId && state.completedChecks.includes(node.nodeId),
+    )
+  ) {
+    return {
+      allowed: false,
+      message: "pose_problem requires a core nodeId with a passed ask_check.",
     };
   }
   return { allowed: true };
 }
 
 const nextPhases: Record<LessonPhase, readonly LessonPhase[]> = {
-  probe: ["plan", "teach"],
+  probe: ["plan"],
   plan: ["teach"],
   teach: ["practice"],
   practice: [],

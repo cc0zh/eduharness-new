@@ -21,6 +21,7 @@ function trace(filename: string, sessionId: string) {
     const events = database
       .prepare(`SELECT seq, run_id AS runId, created_at AS timestamp,
       json_extract(payload_json, '$.type') AS event,
+      json_extract(payload_json, '$.reason') AS reason,
       json_extract(payload_json, '$.toolCallId') AS toolCallId,
       json_extract(payload_json, '$.toolName') AS toolName,
       json_extract(payload_json, '$.isError') AS isError

@@ -249,6 +249,7 @@ export class Runs {
           ledger.stream,
           this.store.messages(sessionId).map(({ message }) => message),
           lesson,
+          runtime.thinkingLevel,
         );
         run.agent = wired.agent;
         const onEvent = (event: AgentEvent) => {
@@ -261,6 +262,7 @@ export class Runs {
           }
           if (event.type === "message_end" && event.message.role === "assistant" && run.slot) {
             const message = event.message;
+            if (message.stopReason === "error") runtime.onRunError?.(run.id, message.errorMessage);
             ledger.finish(message, run.abortRequested);
             if (
               assistantText(message) ||
@@ -309,7 +311,8 @@ export class Runs {
           ledger.finish(undefined, run.abortRequested);
         }
       }
-    } catch {
+    } catch (error) {
+      runtime.onRunError?.(run.id, error);
       failed = true;
     }
 

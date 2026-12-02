@@ -10,6 +10,7 @@ export const app = new Hono().get("/health", (context) => context.json({ status:
 
 export function createApp(database: DatabaseSync, runtime?: ServerRuntime) {
   const store = new SessionStore(database);
+  store.recoverInterruptedRuns();
   const runs = new Runs(store, runtime);
 
   return new Hono()

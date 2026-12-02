@@ -45,6 +45,7 @@ describe("static tool contracts", () => {
     const transfer = staticTools.find((tool) => tool.name === "pose_problem");
     if (!transfer) throw new Error("pose_problem schema is missing");
     expect((transfer.parameters as unknown as { required: readonly string[] }).required).toEqual([
+      "nodeId",
       "transferContext",
       "rubric",
       "committedKey",

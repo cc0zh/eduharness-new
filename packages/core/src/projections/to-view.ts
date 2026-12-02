@@ -1,4 +1,4 @@
-import { getToolVisibility, visibleToolText } from "../tools.js";
+import { failedToolCalls, getToolVisibility, visibleToolText } from "../tools.js";
 import type {
   ContentBlock,
   JsonValue,
@@ -58,10 +58,13 @@ function textFromUser(message: Extract<NativeMessage, { role: "user" }>): string
   return parts.join("\n");
 }
 
-function learnerSafeRecord(record: PersistedMessage): PersistedMessage | undefined {
+function learnerSafeRecord(
+  record: PersistedMessage,
+  failed: ReadonlySet<string>,
+): PersistedMessage | undefined {
   const message = record.message;
   if (message.role === "toolResult") {
-    if (!getToolVisibility(message.toolName)?.showResult) return undefined;
+    if (message.isError || !getToolVisibility(message.toolName)?.showResult) return undefined;
     return {
       ...record,
       message: { ...message, details: undefined, usage: undefined },
@@ -70,7 +73,14 @@ function learnerSafeRecord(record: PersistedMessage): PersistedMessage | undefin
   if (message.role !== "assistant") return cloneValue(record);
   const content = message.content.flatMap<ContentBlock>((block): ContentBlock[] => {
     if (block.type === "text" || block.type === "image") return [block];
-    if (block.type !== "toolCall" || block.argumentsError) return [];
+    if (
+      block.type !== "toolCall" ||
+      block.argumentsError ||
+      failed.has(block.id) ||
+      message.stopReason === "aborted" ||
+      message.stopReason === "error"
+    )
+      return [];
     const visibility = getToolVisibility(block.name);
     if (!visibility) return [];
     const visibleArgs: Record<string, JsonValue> = {};
@@ -96,11 +106,12 @@ export function projectView(
   records: readonly PersistedMessage[],
 ): ViewProjection {
   const unique = uniqueRecords(records, session.sessionId);
+  const failed = failedToolCalls(unique);
   const revealed = session.status === "completed";
   const xray = revealed
     ? unique.map((record) => cloneValue(record))
     : unique.flatMap((record) => {
-        const safe = learnerSafeRecord(record);
+        const safe = learnerSafeRecord(record, failed);
         return safe ? [safe] : [];
       });
   const dialogue: { role: "assistant" | "user"; text: string }[] = [];
@@ -114,7 +125,10 @@ export function projectView(
     const parts: string[] = [];
     for (const block of message.content) {
       if (block.type === "text") parts.push(block.text);
-      const text = visibleToolText(block);
+      const text =
+        message.stopReason === "aborted" || message.stopReason === "error"
+          ? undefined
+          : visibleToolText(block, failed);
       if (text) parts.push(text);
     }
     if (parts.length > 0) dialogue.push({ role: "assistant", text: parts.join("\n") });

@@ -122,7 +122,6 @@ async function fixture(
   options: { retryFirst?: boolean; judgeIncorrect?: boolean } = {},
 ) {
   const requests: TranscriptContext[] = [];
-  const executed: string[] = [];
   const streamFn: StreamFn = async (requested, context, hooks) => {
     const script = scripts[requests.length];
     requests.push(context);
@@ -159,13 +158,6 @@ async function fixture(
     );
     return stream;
   };
-  const tools = staticTools.map((definition) => ({
-    ...definition,
-    execute: async () => {
-      executed.push(definition.name);
-      return { content: [{ type: "text" as const, text: "Recorded." }], details: {} };
-    },
-  }));
   const directory = mkdtempSync(join(tmpdir(), "edu-server-e2e-"));
   const filename = join(directory, "runtime.sqlite");
   const database = openDatabase(filename);
@@ -177,7 +169,7 @@ async function fixture(
       arm,
       systemPrefix: "Teach clearly.",
       dynamicTail: (state) => `Tail phase: ${(state as LessonState).phase}`,
-      tools,
+      tools: staticTools,
       maskEnabled: true,
       suspensionEnabled: true,
       committedKeyEnabled: true,
@@ -220,7 +212,7 @@ async function fixture(
       { env: { ...process.env, DB_PATH: filename }, encoding: "utf8" },
     );
 
-  return { post, get, database, sessionId, requests, executed, nativeMessages, trace };
+  return { post, get, database, sessionId, requests, nativeMessages, trace };
 }
 
 type Frame = { event: string; seq?: number; data: Record<string, unknown> };
@@ -418,6 +410,7 @@ it("stops after a question even when earlier tools didn't terminate, and preserv
       (reply) =>
         reply.finish({
           calls: [
+            call("transition_phase", "to-plan", { phase: "plan", checkPassed: true }),
             call("plan_init", "plan", {
               nodes: [{ nodeId: "core1", objective: "Addition", core: true }],
               edges: [],
@@ -461,7 +454,11 @@ it("stops after a question even when earlier tools didn't terminate, and preserv
       .isError,
   ).toBe(true);
   expect(f.requests).toHaveLength(1);
-  expect(f.executed).toEqual(["plan_init", "transition_phase", "ask_check"]);
+  expect(
+    events.flatMap(({ event, data }) =>
+      event === "tool_end" && data.isError === false ? [data.toolName] : [],
+    ),
+  ).toEqual(["transition_phase", "plan_init", "transition_phase", "ask_check"]);
   const view = await (await f.get("/view")).text();
   expect(view).toContain("What is 2+2?");
   expect(view + JSON.stringify(events)).not.toContain(sentinel);
