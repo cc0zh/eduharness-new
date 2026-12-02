@@ -1,7 +1,7 @@
 import type { Api, Model, SimpleStreamOptions, Usage } from "@earendil-works/pi-ai";
 
 type Attempt = {
-  role: "teacher" | "student";
+  role: "teacher" | "student" | "judge";
   upperUsd: number;
   httpStatus?: number;
   usage?: Usage;
@@ -16,6 +16,7 @@ export class LiveBudget {
   constructor(
     private readonly model: Model<Api>,
     private readonly priorAccountedUsd = 0,
+    private readonly onAccounted?: (accountedUsd: number) => void,
   ) {
     if (
       !Number.isFinite(priorAccountedUsd) ||
@@ -26,8 +27,13 @@ export class LiveBudget {
     }
   }
 
-  request(role: Attempt["role"], maxTokens: number, options?: SimpleStreamOptions) {
-    const { cost, contextWindow } = this.model;
+  request(
+    role: Attempt["role"],
+    maxTokens: number,
+    options?: SimpleStreamOptions,
+    model = this.model,
+  ) {
+    const { cost, contextWindow } = model;
     const upperUsd =
       (contextWindow * Math.max(cost.input, cost.cacheRead, cost.cacheWrite) +
         maxTokens * cost.output) /
@@ -39,11 +45,12 @@ export class LiveBudget {
       init?.signal?.throwIfAborted();
       if (this.stopped || this.accountedUsd() + upperUsd > this.limitUsd) {
         this.stopped = true;
-        throw new Error("Lesson budget: next provider attempt could exceed $3.");
+        throw new Error("Live budget: next provider attempt could exceed $3.");
       }
       const attempt = { role, upperUsd } as Attempt;
       this.attempts.push(attempt);
       attempts.push(attempt);
+      this.onAccounted?.(this.accountedUsd());
       const response = await dispatch(input, init);
       attempt.httpStatus = response.status;
       return response;
@@ -57,6 +64,7 @@ export class LiveBudget {
           [usage.input, usage.cacheRead, usage.cacheWrite, usage.output].some((n) => n > 0)
         ) {
           last.usage = usage;
+          this.onAccounted?.(this.accountedUsd());
           if (this.accountedUsd() >= this.limitUsd) this.stopped = true;
         }
       },
@@ -89,7 +97,7 @@ export class LiveBudget {
       countWithoutUsage: this.attempts.length - known.length,
       conservativeBudgetAccountedUsd: usd(this.accountedUsd()),
       byRole: Object.fromEntries(
-        (["teacher", "student"] as const).map((role) => {
+        (["teacher", "student", "judge"] as const).map((role) => {
           const attempts = this.attempts.filter((attempt) => attempt.role === role);
           return [
             role,
@@ -102,7 +110,7 @@ export class LiveBudget {
           ];
         }),
       ),
-      note: "Provider usage priced by the pi-ai catalog unless DeepSeek reports billed USD. Missing usage retains the full per-attempt budget reservation; the reservation is not a charge.",
+      note: "Usage priced by the pi-ai catalog unless the provider reports billed USD. Missing usage retains the full per-attempt budget reservation; the reservation is not a charge.",
     };
   }
 }

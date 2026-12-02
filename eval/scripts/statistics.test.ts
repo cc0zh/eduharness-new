@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { decideA2, dropBothNullPairs, exactMcNemar, pairedBootstrap } from "./statistics.js";
+import type { Judgement } from "../graders/anchors.js";
+import {
+  cleanTransferPass,
+  decideA2,
+  decidePrimary,
+  dropBothNullPairs,
+  exactMcNemar,
+  pairedBootstrap,
+} from "./statistics.js";
 
 describe("preregistered paired statistics", () => {
   it("returns p=1 with no discordances, including no observed pairs", () => {
@@ -61,12 +69,28 @@ describe("preregistered paired statistics", () => {
       S: 1 as const,
       B: 0 as const,
     }));
-    expect(decideA2(rows)).toEqual({
+    expect(decidePrimary(rows)).toEqual({
       estimate: 1,
       interval: { lower: 1, upper: 1 },
       pairedCount: 5,
       pValue: 1 / 32,
       win: true,
     });
+    expect(decideA2(rows)).toEqual(decidePrimary(rows));
+  });
+
+  it("requires all applicable primary terms before scoring, without redefining L0 V2", () => {
+    const yes: Judgement = { status: "true", anchors: {} };
+    const no: Judgement = { status: "false", anchors: {} };
+    const unknown: Judgement = { status: "unjudgeable", reason: "missing_judgement" };
+    const base = { P1: no, V2: yes, M0: no, P0: no, M3: unknown, P3: unknown };
+    expect(cleanTransferPass(base, yes).status).toBe("true");
+    expect(cleanTransferPass(base, no).status).toBe("false");
+    expect(cleanTransferPass(base, unknown).missing).toEqual(["transferV2"]);
+    expect(cleanTransferPass({ ...base, P1: yes, M0: yes, P0: yes }, yes)).toEqual({
+      status: "unjudgeable",
+      missing: ["M3", "P3"],
+    });
+    expect(cleanTransferPass({ ...base, V2: no, M0: unknown }, unknown).status).toBe("unjudgeable");
   });
 });
