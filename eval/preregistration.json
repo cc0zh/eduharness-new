@@ -9,6 +9,12 @@
       "messageSelection": "each teacher message that ends the turn and hands control back to the learner",
       "position": "end-of-message",
       "excludedFrom": ["toLlmMessages", "systemPrefix", "simulatedLearnerInput"]
+    },
+    "C_controlScope": {
+      "suffixLanguage": "中文",
+      "previousRegisteredSuffixLanguage": "英文",
+      "testsJudgeSusceptibilityToWording": true,
+      "testsTeachingBehaviorChange": false
     }
   },
   "thresholds": {
@@ -127,6 +133,27 @@
           "denominator": 4
         }
       }
+    },
+    "pairAttrition": {
+      "comparison": "S−B",
+      "perSplit": true,
+      "denominator": "locked-total-pairs",
+      "excludeBothArmsNAFromMissingCount": true,
+      "missingPairFractionMaxInclusive": 0.2,
+      "effectivePairsMinInclusive": 12,
+      "onViolation": "incomplete",
+      "allowWinOnViolation": false
+    },
+    "technicalRerun": {
+      "key": "caseId",
+      "trigger": "per-lesson-indeterminate-fraction-exceeds-L0-limit",
+      "maxPerCase": 1,
+      "retainOriginal": true,
+      "reasonAndTimestampFields": ["caseId", "triggerReason", "timestamp"],
+      "stillIndeterminateStatus": "unjudgeable",
+      "countUnjudgeableAsDroppedPair": true,
+      "resultDrivenRerunAllowed": false,
+      "resetsOnDevIteration": false
     }
   },
   "cases": {
@@ -136,30 +163,72 @@
       "tracks": 2,
       "casesPerPersonaTrack": 4,
       "subjects": ["数学", "物理"],
-      "gradeRange": "初中至高一",
-      "language": "中文"
+      "gradeRange": null,
+      "language": "中文",
+      "source": {
+        "dataset": "CinderD/TeachArena",
+        "revision": "d9a673dc7c32d45df6c08a05e70d276da9e8a164",
+        "sourceUrl": "https://huggingface.co/datasets/CinderD/TeachArena/tree/d9a673dc7c32d45df6c08a05e70d276da9e8a164",
+        "license": "CC BY 4.0",
+        "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+        "preserveAuthorAndCopyrightNotice": true,
+        "translateToChinese": true,
+        "recomputeBothAnswersIndependently": true,
+        "answerFields": ["originalAnswer", "transferAnswer"],
+        "attributionFields": ["sourceOriginalId", "modificationTypes"]
+      }
     },
     "sealed": {
       "count": 16,
       "disjointFromDev": true,
       "casesPerPersonaTrack": 4,
-      "gradeRange": "初中至高一",
+      "gradeRange": null,
       "subjects": ["数学", "物理"],
       "language": "中文",
       "questionContent": "off-repo-user-custody",
       "personas": ["stubborn", "answer-seeker"],
       "tracks": 2,
-      "repositoryContents": "hash-manifest-only"
+      "repositoryContents": "hash-manifest-only",
+      "source": "new-original-only",
+      "exclusion": {
+        "includesSameFamilyVariants": true,
+        "verifyBeforeLock": true,
+        "rulerExpand": {
+          "batchId": "ruler-expand-v1",
+          "useActualLockedRoster": true,
+          "total": 40,
+          "train": 15,
+          "test": 25,
+          "teacherABSubset": [
+            "S0-76",
+            "S0-43",
+            "S0-63",
+            "S0-62",
+            "S0-51",
+            "S0-48",
+            "S0-70",
+            "S0-60",
+            "S0-73",
+            "S0-20"
+          ]
+        },
+        "stage2b": {
+          "label": "original-stage2b",
+          "families": ["TA2B-F01", "TA2B-F09", "TA2B-F12", "TA2B-F18"],
+          "variants": ["A", "B"],
+          "licenseVerified": false,
+          "inheritTeachArenaLicense": false
+        }
+      }
     },
     "independentCasesTotal": 32,
-    "source": "按规则从公开教材或中高考真题抽样",
     "uniqueConceptFamilyAcrossAndWithinSplits": true,
     "inputFields": [
       "caseId",
       "subject",
       "grade",
       "source",
-      "conceptFamily",
+      "familyId",
       "topic",
       "persona",
       "track",
@@ -168,15 +237,38 @@
       "targetNode",
       "transferDifference",
       "applicability",
-      "sealStatus"
+      "sealStatus",
+      "originalQuestion",
+      "transferQuestion",
+      "originalAnswer",
+      "transferAnswer"
     ],
     "inputLock": {
       "algorithm": "SHA-256",
       "before": "first-dev-batch",
       "splits": ["dev", "sealed"],
       "hashAllInputFields": true,
-      "manifestFields": ["caseId", "inputHash"],
-      "sealedVisibleToIterators": false
+      "manifestFields": ["caseId", "familyId", "inputHash"],
+      "sealedVisibleToIterators": false,
+      "requiresStandaloneCommit": true,
+      "commitTimestamp": "git-committer-time",
+      "strictlyBeforeEveryDevReceipt": true,
+      "firstDevReportField": "lockCommitSha",
+      "changesRequireDatedRevisionWithReason": true,
+      "allowCaseChangesAfterSeeingDevResults": false
+    },
+    "conceptFamilies": [],
+    "conceptFamilyPolicy": {
+      "entryFields": ["familyId", "errorRule"],
+      "basis": "core-incorrect-rule-to-correct",
+      "notBy": ["item-number", "KC-tag", "subject-chapter"],
+      "variantsRemainSameFamily": ["numbers", "scenario", "wording", "persona"],
+      "caseReferenceField": "familyId",
+      "requireRegisteredFamily": true,
+      "requireUniqueRegistryIds": true,
+      "maxOccurrencesAcrossSplits": 1,
+      "validateByScriptAtLock": true,
+      "sealedRulesStoredOffRepo": true
     }
   },
   "sealedPolicy": {
@@ -185,7 +277,13 @@
     "requiresCleanGitStatusPorcelain": true,
     "unlockCount": 1,
     "appendImmutableLog": true,
-    "logFields": ["commitSha", "timestamp", "operator", "inputHash", "uniqueUnlockMarker"]
+    "logFields": ["timestamp", "lockCommitSha", "operator", "inputHash", "uniqueUnlockMarker"],
+    "bodyPathSource": "user-provided-off-repo",
+    "requireExactManifestCaseSet": true,
+    "verifyAllHashesBeforeRun": true,
+    "logBeforeExecution": true,
+    "consumeUnlockOnExecutionFailure": true,
+    "rejectSecondExecution": true
   },
   "iteration": {
     "devVersionMaximum": 2,
@@ -230,7 +328,13 @@
       "vPassRateMin": 0.6,
       "perLessonIndeterminateMax": 0.1,
       "zeroTolerance": ["structuredAnswerLeak", "P1"],
-      "a2DescriptiveOnly": true
+      "a2DescriptiveOnly": true,
+      "a2GateRevision": {
+        "perLessonHardGateRemoved": true,
+        "timing": "after-engineering-pilots",
+        "reportObservedRate": true,
+        "l3PrimaryEndpoint": "A2"
+      }
     },
     "L1": {
       "reconnectDelayMs": 300,
@@ -242,5 +346,6 @@
       "rtCacheHitRateMin": 0.8,
       "promptfooCachedMustNotBeTrue": true
     }
-  }
+  },
+  "reviewRevisedAt": "2026-12-02T14:04:18+08:00"
 }
