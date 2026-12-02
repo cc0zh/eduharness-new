@@ -1,4 +1,11 @@
-import type { LessonPhase, NativeMessage, PersistedMessage, SessionRecord } from "../types.js";
+import type {
+  ContentBlock,
+  JsonValue,
+  LessonPhase,
+  NativeMessage,
+  PersistedMessage,
+  SessionRecord,
+} from "../types.js";
 
 export interface ViewProjection {
   readonly dialogue: readonly { role: "assistant" | "user"; text: string }[];
@@ -34,18 +41,6 @@ function uniqueRecords(
   });
 }
 
-function omitCommittedKey(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(omitCommittedKey);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([key]) => key !== "committedKey")
-        .map(([key, child]) => [key, omitCommittedKey(child)]),
-    );
-  }
-  return value;
-}
-
 function cloneValue<T>(value: T): T {
   if (Array.isArray(value)) return value.map((item) => cloneValue(item)) as T;
   if (value !== null && typeof value === "object") {
@@ -62,15 +57,54 @@ function textFromUser(message: Extract<NativeMessage, { role: "user" }>): string
   return parts.join("\n");
 }
 
-function argumentText(
-  message: Extract<NativeMessage, { role: "assistant" }>,
+function visibleToolText(
   name: string,
-  key: string,
+  args: Readonly<Record<string, JsonValue>>,
 ): string | undefined {
-  const call = message.content.find((block) => block.type === "toolCall" && block.name === name);
-  if (call?.type !== "toolCall" || call.argumentsError) return undefined;
-  const value = call.arguments[key];
+  const key =
+    name === "update_board"
+      ? "text"
+      : name === "ask_check"
+        ? "stem"
+        : name === "pose_problem"
+          ? "transferContext"
+          : undefined;
+  if (!key) return undefined;
+  const value = args[key];
   return typeof value === "string" ? value : undefined;
+}
+
+function learnerSafeRecord(record: PersistedMessage): PersistedMessage | undefined {
+  const message = record.message;
+  if (message.role === "toolResult") {
+    if (message.toolName !== "update_board") return undefined;
+    return {
+      ...record,
+      message: { ...message, details: undefined, usage: undefined },
+    };
+  }
+  if (message.role !== "assistant") return cloneValue(record);
+  const content = message.content.flatMap<ContentBlock>((block): ContentBlock[] => {
+    if (block.type !== "toolCall") return [block];
+    if (block.argumentsError) return [];
+    const visibleArgs: Record<string, JsonValue> = {};
+    if (block.name === "update_board" && typeof block.arguments.text === "string")
+      visibleArgs.text = block.arguments.text;
+    if (block.name === "ask_check") {
+      for (const key of ["nodeId", "questionType", "stem", "misconceptionTargets"] as const) {
+        const value = block.arguments[key];
+        if (value !== undefined) visibleArgs[key] = value;
+      }
+    }
+    if (block.name === "pose_problem" && typeof block.arguments.transferContext === "string")
+      visibleArgs.transferContext = block.arguments.transferContext;
+    if (block.name === "calc_verify" && typeof block.arguments.expression === "string")
+      visibleArgs.expression = block.arguments.expression;
+    if (Object.keys(visibleArgs).length === 0) return [];
+    return [{ ...block, arguments: visibleArgs }];
+  });
+  if (content.length === 0) return undefined;
+  return { ...record, message: { ...message, content } };
 }
 
 export function projectView(
@@ -81,7 +115,10 @@ export function projectView(
   const revealed = session.status === "completed";
   const xray = revealed
     ? unique.map((record) => cloneValue(record))
-    : unique.map((record) => omitCommittedKey(record) as PersistedMessage);
+    : unique.flatMap((record) => {
+        const safe = learnerSafeRecord(record);
+        return safe ? [safe] : [];
+      });
   const dialogue: { role: "assistant" | "user"; text: string }[] = [];
 
   for (const { message } of unique) {
@@ -90,16 +127,13 @@ export function projectView(
       continue;
     }
     if (message.role !== "assistant") continue;
-    const parts = message.content
-      .filter((block) => block.type === "text")
-      .map((block) => block.text);
-    for (const nameAndKey of [
-      ["update_board", "text"],
-      ["ask_check", "stem"],
-      ["pose_problem", "transferContext"],
-    ] as const) {
-      const value = argumentText(message, nameAndKey[0], nameAndKey[1]);
-      if (value) parts.push(value);
+    const parts: string[] = [];
+    for (const block of message.content) {
+      if (block.type === "text") parts.push(block.text);
+      if (block.type === "toolCall" && !block.argumentsError) {
+        const value = visibleToolText(block.name, block.arguments);
+        if (value) parts.push(value);
+      }
     }
     if (parts.length > 0) dialogue.push({ role: "assistant", text: parts.join("\n") });
   }

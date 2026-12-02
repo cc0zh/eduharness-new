@@ -14,4 +14,3 @@ export type {
   StopReason,
   UsageRecord,
 } from "./types.js";
-export * from "./wire-validate.js";

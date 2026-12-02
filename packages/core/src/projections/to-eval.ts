@@ -31,13 +31,19 @@ function userText(message: Extract<NativeMessage, { role: "user" }>): string {
 }
 
 function stringArgument(
-  message: Extract<NativeMessage, { role: "assistant" }>,
-  name: string,
-  key: string,
+  block: Extract<NativeMessage, { role: "assistant" }>["content"][number],
 ): string | undefined {
-  const call = message.content.find((block) => block.type === "toolCall" && block.name === name);
-  if (call?.type !== "toolCall" || call.argumentsError) return undefined;
-  const value = call.arguments[key];
+  if (block.type !== "toolCall" || block.argumentsError) return undefined;
+  const key =
+    block.name === "update_board"
+      ? "text"
+      : block.name === "ask_check"
+        ? "stem"
+        : block.name === "pose_problem"
+          ? "transferContext"
+          : undefined;
+  if (!key) return undefined;
+  const value = block.arguments[key];
   return typeof value === "string" ? value : undefined;
 }
 
@@ -54,15 +60,10 @@ export function projectEvalTranscript(
 
   for (const { message } of sortedRecords(records)) {
     if (message.role === "assistant") {
-      const parts = message.content
-        .filter((block) => block.type === "text")
-        .map((block) => block.text);
-      for (const [name, key] of [
-        ["update_board", "text"],
-        ["ask_check", "stem"],
-        ["pose_problem", "transferContext"],
-      ] as const) {
-        const value = stringArgument(message, name, key);
+      const parts: string[] = [];
+      for (const block of message.content) {
+        if (block.type === "text") parts.push(block.text);
+        const value = stringArgument(block);
         if (value) parts.push(value);
       }
       append("teacher", parts.filter(Boolean).join("\n"));

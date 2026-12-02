@@ -71,6 +71,12 @@ describe("projectEvalTranscript", () => {
           },
           {
             type: "toolCall",
+            id: "board-2",
+            name: "update_board",
+            arguments: { text: "Use the shared scale factor." },
+          },
+          {
+            type: "toolCall",
             id: "plan",
             name: "plan_init",
             arguments: { nodes: [{ nodeId: "n1", objective: "scale", core: true }], edges: [] },
@@ -92,7 +98,7 @@ describe("projectEvalTranscript", () => {
       {
         id: "2",
         role: "teacher",
-        text: "A ratio stays fixed when both terms scale equally.\nThe scale factor is shared.\nWhy does the ratio stay fixed?",
+        text: "A ratio stays fixed when both terms scale equally.\nThe scale factor is shared.\nWhy does the ratio stay fixed?\nUse the shared scale factor.",
       },
       {
         id: "3",

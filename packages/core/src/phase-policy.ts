@@ -21,6 +21,8 @@ export function validatePlan(plan: PlanGraph): string[] {
   const issues: string[] = [];
   const ids = new Set<string>();
   if (plan.nodes.length === 0) issues.push("Plan must contain at least one node.");
+  if (!plan.nodes.some((node) => node.core))
+    issues.push("Plan must contain at least one core node.");
   for (const node of plan.nodes) {
     if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(node.nodeId))
       issues.push(`Invalid nodeId '${node.nodeId}'. Use letters, digits, '_' or '-'.`);
@@ -147,10 +149,11 @@ export function transitionPhase(
   if (
     phase === "practice" &&
     (state.phase !== "teach" ||
+      state.suspended !== undefined ||
       !state.plan?.nodes.some((node) => node.core && state.completedChecks.includes(node.nodeId)))
   )
     issues.push(
-      "Before practice, complete an ask_check answer-and-judge loop for at least one core nodeId in teach.",
+      "Before practice, finish any suspended task and complete an ask_check answer-and-judge loop for at least one core nodeId in teach.",
     );
   return { state: issues.length > 0 ? state : { ...state, phase }, issues };
 }

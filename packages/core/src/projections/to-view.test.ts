@@ -30,6 +30,12 @@ const assistant: NativeMessage = {
     },
     {
       type: "toolCall",
+      id: "board-2",
+      name: "update_board",
+      arguments: { text: "Second board line" },
+    },
+    {
+      type: "toolCall",
       id: "plan",
       name: "plan_init",
       arguments: {
@@ -42,7 +48,17 @@ const assistant: NativeMessage = {
       type: "toolCall",
       id: "calc",
       name: "calc_verify",
-      arguments: { expression: "2/3", expected: "2/3" },
+      arguments: { expression: "2/3", expected: "private-answer" },
+    },
+    {
+      type: "toolCall",
+      id: "pose",
+      name: "pose_problem",
+      arguments: {
+        transferContext: "A changed scale problem",
+        committedKey: "pose-answer",
+        rubric: "private-rubric",
+      },
     },
     {
       type: "toolCall",
@@ -78,10 +94,17 @@ describe("projectView", () => {
     expect(JSON.stringify(result)).not.toContain("secret");
     expect(result.dialogue.map((entry) => entry.text).join("\n")).toContain("Why?");
     expect(result.dialogue.map((entry) => entry.text).join("\n")).toContain("Visible progress");
+    expect(result.dialogue.map((entry) => entry.text).join("\n")).toContain("Second board line");
+    expect(result.dialogue.map((entry) => entry.text).join("\n")).toContain(
+      "A changed scale problem",
+    );
     expect(result.dialogue.some((entry) => entry.text.includes("plan_init"))).toBe(false);
     expect(result.dialogue.some((entry) => entry.text.includes("Apply the scale factor"))).toBe(
       false,
     );
+    expect(JSON.stringify(result)).not.toContain("private-answer");
+    expect(JSON.stringify(result)).not.toContain("pose-answer");
+    expect(JSON.stringify(result)).not.toContain("private-rubric");
     expect(result.dialogue.some((entry) => entry.text.includes("2/3"))).toBe(false);
     expect(result.dialogue.some((entry) => entry.text.includes("transition_phase"))).toBe(false);
     const toolCall = result.xray[0]?.message;
