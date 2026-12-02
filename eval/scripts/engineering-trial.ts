@@ -19,12 +19,39 @@ const budgetFile = source
   ? resolve(source, "..", `${basename(source)}.v${preregistration.version}-regrade-budget.json`)
   : resolve(directory, "trial-budget.json");
 const lock = `${budgetFile}.lock`;
-try {
-  closeSync(openSync(lock, "wx"));
-} catch {
-  throw new Error("The source trial budget is locked by another run (or an interrupted run).");
+
+function openBudgetLock(path: string) {
+  try {
+    return openSync(path, "wx");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  // Do not automatically unlink: an interrupted launcher may have left a
+  // Promptfoo child still writing to the ledger, or another launch may race us.
+  const contents = readFileSync(path, "utf8").trim();
+  const pid = Number(contents);
+  const recovery = `After confirming no trial or Promptfoo child is still running, remove only ${path} and retry. Preserve the budget ledger.`;
+  if (!/^\d+$/.test(contents) || pid < 1 || pid > 0x7fffffff) {
+    throw new Error(`Trial budget lock has no valid owner PID. ${recovery}`);
+  }
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+      throw new Error(`Stale trial budget lock: PID ${pid} has exited. ${recovery}`);
+    }
+    throw new Error(`Cannot verify trial budget lock owner PID ${pid}: ${path}`, { cause: error });
+  }
+  throw new Error(`Trial budget is locked by running PID ${pid}: ${path}`);
 }
+
+const fd = openBudgetLock(lock);
 try {
+  try {
+    writeFileSync(fd, `${process.pid}\n`);
+  } finally {
+    closeSync(fd);
+  }
   const prior = Number(process.env.EDUHARNESS_PRIOR_TRIAL_USD ?? 0);
   const ledger = existsSync(budgetFile) ? JSON.parse(readFileSync(budgetFile, "utf8")) : undefined;
   if (ledger && (ledger.label !== TRIAL || !Number.isFinite(ledger.accountedUsd)))

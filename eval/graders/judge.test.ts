@@ -1,6 +1,6 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { validateJudgements, validateTransfer } from "./anchors.js";
-import { prepareRubric } from "./judge.js";
+import { createJudge, JUDGE_MODEL, prepareRubric } from "./judge.js";
 import { evidenceCatalog } from "./passages.js";
 
 const messages = [
@@ -11,6 +11,19 @@ const messages = [
 ] as const;
 const catalog = evidenceCatalog(messages);
 const at = (passage: string) => ({ passage });
+
+it("selects the default or the requested registered OpenRouter model", () => {
+  try {
+    vi.stubEnv("EVAL_JUDGE_MODEL", "  ");
+    expect(createJudge("unused").model.id).toBe(JUDGE_MODEL);
+    vi.stubEnv("EVAL_JUDGE_MODEL", " openai/gpt-4.1-mini ");
+    expect(createJudge("unused").model.id).toBe("openai/gpt-4.1-mini");
+    vi.stubEnv("EVAL_JUDGE_MODEL", "not-a-registered-model");
+    expect(() => createJudge("unused")).toThrow("missing from the pi-ai registry");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 
 it("offers fixed judgment keys and limits each span endpoint to its historical role", () => {
   const { tool, decode } = prepareRubric("verification_or_transfer", catalog);

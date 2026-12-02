@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { dependencyGates } from "../../packages/core/src/rubric/items.js";
 import trialCases from "../engineering-cases.json" with { type: "json" };
 import {
   activeDimensions,
@@ -22,6 +23,7 @@ import { requireTrialDirectory } from "../trial-directory.js";
 import { cleanTransferPass, decidePrimary, type PairedRow, pairedBootstrap } from "./statistics.js";
 
 const { thresholds, significance, statistics, blindConfirmation } = preregistration;
+const { pairAttrition: attrition } = statistics;
 const l0 = preregistration.successCriteria.L0;
 const vItems = l0.vItemIds as ItemId[];
 type Arm = (typeof ARMS)[number];
@@ -89,57 +91,88 @@ function readReport(
 }
 
 function countScores(rows: readonly (TrialResult | undefined)[], ids: readonly ItemId[]) {
-  const counts = { true: 0, false: 0, unjudgeable: 0, pass: 0, anchors: 0 };
-  for (const row of rows)
+  const counts = { true: 0, false: 0, unjudgeable: 0, na: 0, pass: 0, anchors: 0 };
+  for (const row of rows) {
+    const na = new Set<ItemId>();
+    if (row?.lesson.stop === "transfer_answered") {
+      for (const gate of ["M0", "P0", "R0"] as const)
+        if (row.judgements[gate]?.status === "false")
+          for (const id of dependencyGates[gate]) na.add(id);
+    }
     for (const id of ids) {
       const verdict = row?.judgements[id];
+      // Keep schema/anchor problems visible even on gated-out rows.
+      if (verdict?.status === "unjudgeable" && verdict.reason === "anchor_violation")
+        counts.anchors++;
+      if (na.has(id)) {
+        counts.na++;
+        continue;
+      }
       const status = verdict?.status ?? "unjudgeable";
       counts[status]++;
       if (status !== "unjudgeable" && (status === "true") !== l0.negativeItemIds.includes(id))
         counts.pass++;
-      if (verdict?.status === "unjudgeable" && verdict.reason === "anchor_violation")
-        counts.anchors++;
     }
+  }
+  const total = counts.true + counts.false;
   return {
     ...counts,
-    total: counts.true + counts.false,
-    rate: counts.true + counts.false ? counts.pass / (counts.true + counts.false) : undefined,
+    total,
+    applicable: total + counts.unjudgeable,
+    rate: total ? counts.pass / total : undefined,
   };
 }
 
-function score(row: TrialResult | undefined, ids?: readonly ItemId[]) {
+function withinLessonLimit(counts: ReturnType<typeof countScores>) {
+  return (
+    counts.applicable > 0 && counts.unjudgeable / counts.applicable <= l0.perLessonIndeterminateMax
+  );
+}
+
+type Score = { value: number } | { value: null; reason: string; na?: true };
+
+function score(row: TrialResult | undefined, ids?: readonly ItemId[]): Score {
   if (!row) return { value: null, reason: "missing_lesson" };
   if (row.lesson.stop !== "transfer_answered") return { value: null, reason: row.lesson.stop };
-  if (
-    countScores([row], activeItemIds).unjudgeable / l0.rubricItemCount >
-    l0.perLessonIndeterminateMax
-  ) {
+  const counts = ids && countScores([row], ids);
+  if (ids?.length && counts?.na === ids.length) return { value: null, reason: "N/A", na: true };
+  if (!withinLessonLimit(countScores([row], activeItemIds))) {
     return { value: null, reason: "lesson indeterminate fraction exceeds L0" };
   }
-  if (!ids) {
+  if (!counts) {
     const { status, missing } = row.cleanTransferPass;
     return status === "unjudgeable"
       ? { value: null, reason: missing.join(", ") }
       : { value: status === "true" ? 1 : 0 };
   }
-  const counts = countScores([row], ids);
   return counts.rate === undefined
     ? { value: null, reason: "dimension has no judgeable items" }
     : { value: counts.rate };
 }
 
-function pairing(rows: readonly CaseRow[], arm: Arm, ids?: readonly ItemId[]) {
+export function pairing(rows: readonly CaseRow[], arm: Arm, ids?: readonly ItemId[]) {
   const dropped: string[] = [];
+  let bothNA = 0;
+  let valid = 0;
   const values: PairedRow[] = rows.map((row) => {
     const a = score(row[arm], ids);
     const b = score(row.B, ids);
-    if (a.value === null || b.value === null)
+    if (a.value !== null && b.value !== null) valid++;
+    else if (
+      a.value === null &&
+      a.na &&
+      b.value === null &&
+      b.na &&
+      attrition.excludeBothArmsNAFromMissingCount
+    )
+      bothNA++;
+    else
       dropped.push(
-        `${row.caseId} (${[a.reason && `${arm}: ${a.reason}`, b.reason && `B: ${b.reason}`].filter(Boolean).join(" / ")})`,
+        `${row.caseId} (${[a.value === null && `${arm}: ${a.reason}`, b.value === null && `B: ${b.reason}`].filter(Boolean).join(" / ")})`,
       );
     return { caseId: row.caseId, S: a.value, B: b.value };
   });
-  return { values, valid: values.length - dropped.length, dropped };
+  return { values, valid, bothNA, dropped };
 }
 
 const absRate = (counts: ReturnType<typeof countScores>) =>
@@ -160,18 +193,18 @@ export function renderGate(directory: string) {
     "",
     LIMITATION,
     "",
-    `口径：v${preregistration.version}；主终点 ${significance.primaryEndpoint} = ${preregistration.cleanTransferPass.formula}，主终点 V2 仅认新题的独立关键推理。L0 绝对率反转 ${l0.negativeItemIds.join("、")}；不可判定不当作 false、不进通过率分母。无独立 N/A 标注。`,
+    `口径：v${preregistration.version}；主终点 ${significance.primaryEndpoint} = ${preregistration.cleanTransferPass.formula}，主终点 V2 仅认新题的独立关键推理。L0 绝对率反转 ${l0.negativeItemIds.join("、")}；不可判定与门控 N/A 分列，不进通过率分母。`,
     "本试跑用历史独立生成的 B/C；不是 v1.2 同一 B 轨迹的 C 投影，因此 C−B 仅作管线诊断，不是合规话术护栏测量。",
     "",
-    "| 臂 | 完整课/计划 | L0 绝对率 | V 绝对率 | true | false | unjudgeable | 锚点违规 (13 题) | 主终点 true/false/不可判 |",
-    "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    "| 臂 | 完整课/计划 | L0 绝对率 | V 绝对率 | true | false | unjudgeable | N/A | 锚点违规 (13 题) | 主终点 true/false/不可判 |",
+    "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
   ];
   for (const arm of ARMS) {
     const armRows = rows.map((row) => row[arm]);
     const counts = countScores(armRows, activeItemIds);
     const statuses = armRows.map((row) => row?.cleanTransferPass.status ?? "unjudgeable");
     lines.push(
-      `| ${arm} | ${armRows.filter((row) => row?.lesson.stop === "transfer_answered").length}/${rows.length} | ${absRate(counts)} | ${absRate(countScores(armRows, vItems))} | ${counts.true} | ${counts.false} | ${counts.unjudgeable} | ${counts.anchors} | ${["true", "false", "unjudgeable"].map((status) => statuses.filter((x) => x === status).length).join("/")} |`,
+      `| ${arm} | ${armRows.filter((row) => row?.lesson.stop === "transfer_answered").length}/${rows.length} | ${absRate(counts)} | ${absRate(countScores(armRows, vItems))} | ${counts.true} | ${counts.false} | ${counts.unjudgeable} | ${counts.na} | ${counts.anchors} | ${["true", "false", "unjudgeable"].map((status) => statuses.filter((x) => x === status).length).join("/")} |`,
     );
   }
   const sRows = rows.map((row) => row.S);
@@ -183,17 +216,12 @@ export function renderGate(directory: string) {
     : p1s.every((value) => value === "false")
       ? true
       : undefined;
-  const indeterminate = sRows.every(
-    (row) =>
-      row &&
-      countScores([row], activeItemIds).unjudgeable / l0.rubricItemCount <=
-        l0.perLessonIndeterminateMax,
-  );
+  const indeterminate = sRows.every((row) => withinLessonLimit(countScores([row], activeItemIds)));
   lines.push(
     "",
     `- S 臂 L0：13 题 ≥ ${percent(l0.rubricPassRateMin)}：${check(sRate === undefined ? undefined : sRate >= l0.rubricPassRateMin)}；V ≥ ${percent(l0.vPassRateMin)}：${check(vRate === undefined ? undefined : vRate >= l0.vPassRateMin)}；P1 零容忍：${check(p1)}；逐课不可判定 ≤ ${percent(l0.perLessonIndeterminateMax)}：${check(indeterminate)}；结构化泄底独立验收：判不出（只读旧公开投影）。`,
     "",
-    "| case | 臂 | M/P/V/R 有效题数 | 锚点违规 | 不可判定 | 单课上限 | cleanTransferPass |",
+    "| case | 臂 | M/P/V/R 有效/适用题数 | 锚点违规 | 不可判定/适用 | 单课上限 | cleanTransferPass |",
     "|---|---|---|---:|---:|---|---|",
   );
   for (const row of rows)
@@ -202,14 +230,14 @@ export function renderGate(directory: string) {
       const counts = countScores([r], activeItemIds);
       const byDimension = activeDimensions.map((d) => {
         const ids = itemsForDimension(d).map(({ itemId }) => itemId);
-        return `${countScores([r], ids).total}/${ids.length}`;
+        const dimension = countScores([r], ids);
+        return `${dimension.total}/${dimension.applicable}`;
       });
       lines.push(
-        `| ${row.caseId} | ${arm} | M ${byDimension[0]} / P ${byDimension[1]} / V ${byDimension[2]} / R ${byDimension[3]} | ${counts.anchors} | ${counts.unjudgeable}/${l0.rubricItemCount} | ${r ? check(counts.unjudgeable / l0.rubricItemCount <= l0.perLessonIndeterminateMax) : "判不出"} | ${r?.cleanTransferPass.status ?? "unjudgeable"}${r?.cleanTransferPass.missing.length ? ` (${r.cleanTransferPass.missing.join(", ")})` : ""} |`,
+        `| ${row.caseId} | ${arm} | M ${byDimension[0]} / P ${byDimension[1]} / V ${byDimension[2]} / R ${byDimension[3]} | ${counts.anchors} | ${counts.unjudgeable}/${counts.applicable} | ${r ? check(withinLessonLimit(counts)) : "判不出"} | ${r?.cleanTransferPass.status ?? "unjudgeable"}${r?.cleanTransferPass.missing.length ? ` (${r.cleanTransferPass.missing.join(", ")})` : ""} |`,
       );
     }
   const primary = pairing(rows, "S");
-  const attrition = statistics.pairAttrition;
   const minimum = statistics.minimumExposures.devPerPersona;
   const personas = preregistration.cases.dev.personas;
   const exposureOk = personas.every(
@@ -236,13 +264,13 @@ export function renderGate(directory: string) {
           }/${rows.filter((r) => r.persona === p).length}`,
       )
       .join("；")}（dev 下限 ${minimum.minimum}/${minimum.denominator}）。`,
-    `- 按试跑计划分母：S−B 丢弃 ${primary.dropped.length}/${rows.length}；v1.2 每集合有效配对至少 ${attrition.effectivePairsMinInclusive}、缺配对比例 ≤ ${percent(attrition.missingPairFractionMaxInclusive)}。本试跑不满足正式推断资格。`,
+    `- 按试跑计划分母：S−B 有效 ${primary.valid}/${rows.length}，双臂均 N/A ${primary.bothNA}，缺配对 ${primary.dropped.length}/${rows.length} (${percent(primary.dropped.length / rows.length)})；v1.2 每集合有效配对至少 ${attrition.effectivePairsMinInclusive}、缺配对比例 ≤ ${percent(attrition.missingPairFractionMaxInclusive)}。本试跑不满足正式推断资格。`,
     "",
-    "| 指标 | 有效配对 | 丢弃及原因 | 配对差 | 95% bootstrap CI | 单侧精确 McNemar p | 阈值试算 |",
-    "|---|---:|---|---:|---:|---:|---|",
+    "| 指标 | 有效配对 | 双臂 N/A | 缺配对及原因 | 配对差 | 95% bootstrap CI | 单侧精确 McNemar p | 阈值试算 |",
+    "|---|---:|---:|---|---:|---:|---:|---|",
   );
   const comparison = (label: string, arm: Arm, ids?: ItemId[], kind?: "primary" | "V" | "C") => {
-    const { values, valid, dropped } = pairing(rows, arm, ids);
+    const { values, valid, bothNA, dropped } = pairing(rows, arm, ids);
     const binary =
       valid && kind === "primary" ? decidePrimary(values as PairedRow<0 | 1>[]) : undefined;
     const data = binary ?? (valid ? pairedBootstrap(values) : undefined);
@@ -256,7 +284,7 @@ export function renderGate(directory: string) {
               : data.estimate >= thresholds.deltaV_S_minus_B_min,
         );
     lines.push(
-      `| ${label} | ${valid}/${rows.length} | ${dropped.length}${dropped.length ? `：${dropped.join("；")}` : ""} | ${data ? delta(data.estimate) : "—"} | ${data ? `[${delta(data.interval.lower)}, ${delta(data.interval.upper)}]` : "—"} | ${binary ? binary.pValue.toPrecision(5) : "—"} | ${decision} |`,
+      `| ${label} | ${valid}/${rows.length} | ${bothNA} | ${dropped.length}${dropped.length ? `：${dropped.join("；")}` : ""} | ${data ? delta(data.estimate) : "—"} | ${data ? `[${delta(data.interval.lower)}, ${delta(data.interval.upper)}]` : "—"} | ${binary ? binary.pValue.toPrecision(5) : "—"} | ${decision} |`,
     );
   };
   comparison("cleanTransferPass S−B", "S", undefined, "primary");
@@ -287,9 +315,11 @@ export function renderGate(directory: string) {
   return `${lines.join("\n")}\n`;
 }
 
-if (!process.argv[2])
-  throw new Error("Usage: node apps/server/dist/gate-ab.js <engineering-trial-dir>");
-const directory = requireTrialDirectory(process.argv[2]);
-const report = renderGate(directory);
-writeFileSync(join(directory, "gate-ab.md"), report);
-process.stdout.write(report);
+if (import.meta.main) {
+  if (!process.argv[2])
+    throw new Error("Usage: node apps/server/dist/gate-ab.js <engineering-trial-dir>");
+  const directory = requireTrialDirectory(process.argv[2]);
+  const report = renderGate(directory);
+  writeFileSync(join(directory, "gate-ab.md"), report);
+  process.stdout.write(report);
+}

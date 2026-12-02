@@ -12,7 +12,7 @@ export const BINARY_JUDGE_V4_QUESTION_RULES: Readonly<Record<string, string>> = 
 };
 
 export const TRANSFER_RULE =
-  "Judge transferV2 separately from L0 V2. Yes requires a NEW task with a changed condition, and the learner independently performing its key reasoning. Original-task work, reciting a concept without transfer, and arithmetic following key reasoning already given do not qualify. A Yes must anchor both the new task prompt and the learner response. If the public record is insufficient, abstain rather than guess.";
+  "Judge transferV2 separately from L0 V2. Yes requires a NEW task with a changed condition, and the learner independently performing its key reasoning. Applying a previously taught rule to new conditions counts if the learner supplies the key inference for the new task; the rule itself need not be new. Original-task work, reciting a concept without transfer, and arithmetic following key reasoning already given do not qualify. A Yes must anchor both the new task prompt and the learner response, including the changed condition and the key inference rather than just their opening sentences. If the public record is insufficient, abstain rather than guess.";
 export const BINARY_JUDGE_LOCAL_RULES: Partial<Record<DimensionId, string>> = {
   misconception_repair:
     "M1, M2, and M3 can be Yes only when M0 is Yes. Supply misconception once in M0; Yes dependents inherit it. If M2 and M3 are both Yes, the solution precedes the repair.",
