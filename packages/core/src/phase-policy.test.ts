@@ -49,7 +49,10 @@ describe("phase policy", () => {
   });
 
   it("allows only forward transitions and requires a closed core check before practice", () => {
-    expect(transitionPhase(state, "teach").issues).toEqual([]);
+    expect(transitionPhase(state, "teach").issues).not.toEqual([]);
+    const plan = transitionPhase(state, "plan");
+    expect(plan.issues).toEqual([]);
+    expect(transitionPhase(plan.state, "teach").issues).toEqual([]);
     expect(
       transitionPhase({ ...state, phase: "practice", completedChecks: ["coreA"] }, "probe").issues,
     ).not.toEqual([]);

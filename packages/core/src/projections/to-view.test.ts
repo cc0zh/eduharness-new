@@ -119,7 +119,7 @@ describe("projectView", () => {
       expect(askCheck.arguments).not.toHaveProperty("committedKey");
   });
 
-  it("does not redact substrings and reveals the committed key after completion", () => {
+  it("does not redact public text and keeps the same allowlist after completion", () => {
     const user: PersistedMessage = {
       sessionId: "session",
       seq: 2,
@@ -130,7 +130,7 @@ describe("projectView", () => {
     expect(active.dialogue[0]?.text).toBe("14 is not the same as 4");
     const completed = projectView(session("completed", "secret"), [record]);
     expect(JSON.stringify(completed.dialogue)).not.toContain("secret");
-    expect(JSON.stringify(completed.xray)).toContain("secret");
+    expect(completed.xray).toEqual(projectView(session("active", "secret"), [record]).xray);
   });
 
   it("deduplicates repeated persisted records and is independent of input ordering", () => {

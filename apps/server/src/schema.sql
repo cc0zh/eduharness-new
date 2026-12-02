@@ -74,5 +74,27 @@ CREATE TABLE IF NOT EXISTS model_requests (
   UNIQUE (session_id, seq)
 );
 
+CREATE TABLE IF NOT EXISTS question_commitments (
+  session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+  tool_call_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  awaiting_seq INTEGER NOT NULL,
+  committed_key BLOB NOT NULL CHECK (length(committed_key) > 0),
+  PRIMARY KEY (session_id, tool_call_id)
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS question_commitments_no_update
+BEFORE UPDATE ON question_commitments BEGIN
+  SELECT RAISE(ABORT, 'question commitment is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS question_commitments_no_replace
+BEFORE INSERT ON question_commitments WHEN EXISTS (
+  SELECT 1 FROM question_commitments
+  WHERE session_id = NEW.session_id AND tool_call_id = NEW.tool_call_id
+) BEGIN
+  SELECT RAISE(ABORT, 'question commitment already exists');
+END;
+
 CREATE INDEX IF NOT EXISTS messages_session_seq ON messages(session_id, seq);
 CREATE INDEX IF NOT EXISTS telemetry_session_created ON run_telemetry(session_id, created_at);

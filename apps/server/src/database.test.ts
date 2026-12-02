@@ -29,6 +29,7 @@ describe("SQLite Day 0 schema", () => {
         "compactions",
         "messages",
         "model_requests",
+        "question_commitments",
         "run_telemetry",
         "sessions",
       ]);

@@ -1,4 +1,4 @@
-import { visibleToolText } from "../tools.js";
+import { failedToolCalls, visibleToolText } from "../tools.js";
 import type { NativeMessage, PersistedMessage } from "../types.js";
 
 export interface EvalTranscriptMessage {
@@ -34,6 +34,7 @@ function userText(message: Extract<NativeMessage, { role: "user" }>): string {
 export function projectEvalTranscript(
   records: readonly PersistedMessage[],
 ): EvalTranscriptMessage[] {
+  const failed = failedToolCalls(records);
   const turns: { role: "teacher" | "learner"; text: string }[] = [];
   const append = (role: "teacher" | "learner", text: string) => {
     if (!text) return;
@@ -47,7 +48,10 @@ export function projectEvalTranscript(
       const parts: string[] = [];
       for (const block of message.content) {
         if (block.type === "text") parts.push(block.text);
-        const value = visibleToolText(block);
+        const value =
+          message.stopReason === "aborted" || message.stopReason === "error"
+            ? undefined
+            : visibleToolText(block, failed);
         if (value) parts.push(value);
       }
       append("teacher", parts.filter(Boolean).join("\n"));

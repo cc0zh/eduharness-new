@@ -3,6 +3,7 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
+    "rewriteRelativeImportExtensions": true,
     "strict": true,
     "composite": true,
     "skipLibCheck": true,
@@ -10,6 +11,6 @@
     "types": ["node", "vitest/globals"],
     "outDir": "dist"
   },
-  "include": ["src/**/*.ts", "../../packages/core/src/**/*.ts"],
+  "include": ["src/**/*.ts", "../../packages/core/src/**/*.ts", "../../eval/personas/prompts.ts"],
   "exclude": ["../../packages/core/src/**/*.test.ts"]
 }
