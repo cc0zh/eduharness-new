@@ -24,8 +24,8 @@ pnpm eval:trial
 
 三轮 Gemini 探索各有独立账本，均复用原转录稿（教师/学生调用 0），不合并判分：
 
-| 模型 / 试跑 | 结果与费用 |
-|---|---|
-| Gemini 2.5 Flash / `engineering-trial-sOOqcu` | 已发 9 次全部 HTTP 404，未计费、无用量回执；账本 `$2.89957812` 是保守占用，不是费用。 |
+| 模型 / 试跑                                         | 结果与费用                                                                                       |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Gemini 2.5 Flash / `engineering-trial-sOOqcu`       | 已发 9 次全部 HTTP 404，未计费、无用量回执；账本 `$2.89957812` 是保守占用，不是费用。            |
 | Gemini 3 Flash Preview / `engineering-trial-eemPCH` | 5 次 HTTP 200，用量回执合计 `$0.0291065`；保守估算下一次会超过 `$0.05`，未发出，未完成六节判分。 |
-| Gemini 3 Flash Preview / `engineering-trial-mcLbqf` | 24 次 HTTP 200，全量完成，OpenRouter Flex 实际计费 **`$0.059058925`**。 |
+| Gemini 3 Flash Preview / `engineering-trial-mcLbqf` | 24 次 HTTP 200，全量完成，OpenRouter Flex 实际计费 **`$0.059058925`**。                          |
