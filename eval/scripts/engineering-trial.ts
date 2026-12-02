@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { preregistration } from "../preregistration.js";
 import { TRIAL } from "../trial.js";
 import { createTrialDirectory, requireTrialDirectory } from "../trial-directory.js";
 
@@ -11,8 +12,12 @@ const args = process.argv.slice(2);
 if (args.length && (args.length !== 2 || args[0] !== "--regrade"))
   throw new Error("Usage: pnpm eval:trial [--regrade <engineering-trial-dir>]");
 const source = args.length ? requireTrialDirectory(args[1]) : undefined;
+if (source && !process.env.OPENROUTER_API_KEY?.trim())
+  throw new Error("Regrade requires OPENROUTER_API_KEY injected into the process environment.");
 const directory = createTrialDirectory();
-const budgetFile = resolve(source ?? directory, "trial-budget.json");
+const budgetFile = source
+  ? resolve(source, "..", `${basename(source)}.v${preregistration.version}-regrade-budget.json`)
+  : resolve(directory, "trial-budget.json");
 const lock = `${budgetFile}.lock`;
 try {
   closeSync(openSync(lock, "wx"));
@@ -21,32 +26,17 @@ try {
 }
 try {
   const prior = Number(process.env.EDUHARNESS_PRIOR_TRIAL_USD ?? 0);
-  const sourceCost = source
-    ? JSON.parse(readFileSync(resolve(source, "cost.json"), "utf8"))
-    : undefined;
-  if (
-    sourceCost &&
-    (sourceCost.label !== TRIAL ||
-      sourceCost.regrade ||
-      !Number.isFinite(sourceCost.conservativeBudgetAccountedUsd))
-  ) {
-    throw new Error(
-      "Regrade requires the budget receipt of the original lesson run, not another regrade.",
-    );
-  }
   const ledger = existsSync(budgetFile) ? JSON.parse(readFileSync(budgetFile, "utf8")) : undefined;
   if (ledger && (ledger.label !== TRIAL || !Number.isFinite(ledger.accountedUsd)))
     throw new Error("Invalid trial budget ledger.");
-  const accountedUsd = Math.max(
-    prior,
-    ledger?.accountedUsd ?? 0,
-    sourceCost?.conservativeBudgetAccountedUsd ?? 0,
-  );
+  const accountedUsd = Math.max(prior, ledger?.accountedUsd ?? 0);
   if (!Number.isFinite(prior) || prior < 0 || accountedUsd > 3)
     throw new Error("Invalid prior $3 budget accounting.");
   writeFileSync(budgetFile, `${JSON.stringify({ label: TRIAL, accountedUsd })}\n`);
   const configDir = resolve(directory, ".promptfoo");
-  console.log(`${TRIAL}\nArtifacts: ${directory}`);
+  console.log(
+    `${TRIAL}\n${source ? "Saved transcripts only; teaching disabled.\n" : ""}Artifacts: ${directory}`,
+  );
   const evalProcess = spawnSync(
     process.execPath,
     [
@@ -71,6 +61,7 @@ try {
         ...process.env,
         EDUHARNESS_TRIAL_DIR: directory,
         EDUHARNESS_REUSE_LESSONS: source ?? "",
+        EDUHARNESS_TRIAL_LEDGER: budgetFile,
         EDUHARNESS_PRIOR_TRIAL_USD: String(accountedUsd),
         PROMPTFOO_CONFIG_DIR: configDir,
         PROMPTFOO_DISABLE_TELEMETRY: "true",

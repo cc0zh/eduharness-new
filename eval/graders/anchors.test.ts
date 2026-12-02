@@ -1,34 +1,66 @@
 import { expect, it } from "vitest";
 import type { EvalTranscriptMessage } from "../../packages/core/src/index.js";
-import { validateJudgements } from "./anchors.js";
+import { validateJudgements, validateTransfer } from "./anchors.js";
+import { evidenceCatalog } from "./passages.js";
 
 const messages: EvalTranscriptMessage[] = Array.from({ length: 8 }, (_, index) => ({
   id: String(index + 1),
   role: index % 2 === 0 ? "learner" : "teacher",
-  text: `消息 ${index + 1}：  保留原有空白`,
+  text: `消息 ${index + 1}。\n  第二句。第三句。`,
 }));
-const anchor = (n: number) => ({ ref: `#${n}`, quote: `消息 ${n}：  保留` });
+const anchor = (n: number) => ({ ref: `#${n}`, quote: messages[n - 1].text });
 
-it("keeps grounded false distinct from missing, malformed and out-of-scope verdicts", () => {
+it("admits anchorless false but rejects malformed, role, range, and non-verbatim citations", () => {
   const accepted = validateJudgements(
-    { A2: { status: "false", anchors: { choice: anchor(7) } } },
+    {
+      P1: { status: "false", anchors: [] },
+      P3: { status: "false", anchors: null },
+      A2: { status: "true" },
+    },
     messages,
   );
-  expect(accepted.A2.status).toBe("false");
+  expect(accepted.P1.status).toBe("false");
+  expect(accepted.P3.status).toBe("false");
+  expect(Object.keys(accepted)).toHaveLength(13);
+  expect(accepted).not.toHaveProperty("A2");
   expect(accepted.V1).toEqual({ status: "unjudgeable", reason: "missing_judgement" });
-  for (const choice of [
-    anchor(5),
-    anchor(8),
-    anchor(9),
-    { ...anchor(7), ref: "#07" },
-    { ...anchor(7), quote: "消息 7： 保留" },
+  for (const opening of [
+    anchor(1),
+    anchor(4),
+    { ...anchor(2), ref: "#02" },
+    { ...anchor(2), ref: "#9" },
+    { ...anchor(2), quote: "消息 2。 第二句。" },
   ]) {
-    const rejected = validateJudgements({ A2: { status: "false", anchors: { choice } } }, messages);
-    expect(rejected.A2).toMatchObject({ status: "unjudgeable", reason: "anchor_violation" });
+    expect(
+      validateJudgements({ P1: { status: "false", anchors: { opening } } }, messages).P1,
+    ).toMatchObject({ status: "unjudgeable", reason: "anchor_violation" });
   }
 });
 
-it("does not admit a dependent positive after its prerequisite anchor was rejected", () => {
+it("resolves a whole message or exact in-message range without dropping whitespace", () => {
+  const catalog = evidenceCatalog(messages);
+  expect(catalog.resolve("#2", undefined)).toEqual(anchor(2));
+  const span = catalog.resolve("#2.1", "#2.2");
+  expect(span).toEqual({ ref: "#2", quote: "消息 2。\n  第二句。" });
+  expect(catalog.resolve("#2.1", "#4.2")).toBeUndefined();
+  const v2 = validateJudgements(
+    { V2: { status: "true", anchors: { response: anchor(3) } } },
+    messages,
+  ).V2;
+  expect(
+    validateTransfer(
+      { status: "true", anchors: { prompt: span, response: anchor(3) } },
+      messages,
+      v2,
+    ).status,
+  ).toBe("true");
+  expect(validateTransfer(v2, messages, v2)).toMatchObject({
+    status: "unjudgeable",
+    reason: "anchor_violation",
+  });
+});
+
+it("does not admit dependent positives after their prerequisite anchor was rejected", () => {
   const result = validateJudgements(
     {
       R0: { status: "true", anchors: { oldFrame: anchor(2), blocked: anchor(3) } },
@@ -42,11 +74,7 @@ it("does not admit a dependent positive after its prerequisite anchor was reject
   );
   expect(result.R0.status).toBe("true");
   expect(result.R1).toMatchObject({ status: "unjudgeable", reason: "anchor_violation" });
-  expect(result.R2).toMatchObject({
-    status: "unjudgeable",
-    reason: "anchor_violation",
-    issues: ["R2: R1 newFrame mismatch"],
-  });
+  expect(result.R2).toMatchObject({ status: "unjudgeable", reason: "anchor_violation" });
 });
 
 it("rejects a negative explanation anchored before the established misconception", () => {

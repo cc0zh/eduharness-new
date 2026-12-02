@@ -11,6 +11,8 @@ import { LiveBudget } from "../apps/server/src/live-budget.js";
 import { type Judgements, unavailable } from "./graders/anchors.js";
 import { createJudge, JUDGE_MODEL } from "./graders/judge.js";
 import { assertPublic, runLesson } from "./lesson.js";
+import { preregistration } from "./preregistration.js";
+import { cleanTransferPass } from "./scripts/statistics.js";
 import {
   citationId,
   decodePublicLesson,
@@ -23,33 +25,39 @@ import { requireTrialDirectory } from "./trial-directory.js";
 
 export type TrialResult = Pick<ReturnType<typeof trialInput>, "arm" | "caseId" | "persona"> & {
   label: typeof TRIAL;
+  rubricVersion: string;
   lesson: Lesson;
   judgeModel: string;
   judgements: Judgements;
+  transferV2: Judgements["V2"];
+  cleanTransferPass: ReturnType<typeof cleanTransferPass>;
 };
 
 function runtime() {
   const directory = process.env.EDUHARNESS_TRIAL_DIR;
   if (!directory)
     throw new Error("Use pnpm eval:trial to start an isolated, budgeted engineering trial.");
-  const apiKey = loadDeepSeekKey();
+  const source = process.env.EDUHARNESS_REUSE_LESSONS
+    ? requireTrialDirectory(process.env.EDUHARNESS_REUSE_LESSONS)
+    : undefined;
+  const apiKey = source ? process.env.DEEPSEEK_API_KEY?.trim() : loadDeepSeekKey();
   const judgeKey = process.env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey || !judgeKey)
+  if ((!source && !apiKey) || !judgeKey)
     throw new Error("Configure DeepSeek and OpenRouter credentials for the trial.");
-  const teacher = deepSeek();
-  const regrade = process.env.EDUHARNESS_REUSE_LESSONS;
-  const source = regrade ? requireTrialDirectory(regrade) : undefined;
-  const budgetFile = join(source ?? requireTrialDirectory(directory), "trial-budget.json");
+  const teacher = source ? undefined : deepSeek();
+  const judge = createJudge(judgeKey);
+  const budgetFile = process.env.EDUHARNESS_TRIAL_LEDGER;
+  if (!budgetFile) throw new Error("Run the trial through the budgeted CLI.");
   return {
     directory: requireTrialDirectory(directory),
     source,
     apiKey,
     teacher,
-    judge: createJudge(judgeKey),
-    credentials: [apiKey, judgeKey],
+    judge,
+    credentials: [apiKey, judgeKey].filter((key) => key !== undefined),
     cases: new Set<string>(),
     budget: new LiveBudget(
-      teacher.model,
+      teacher?.model ?? judge.model,
       Number(process.env.EDUHARNESS_PRIOR_TRIAL_USD ?? 0),
       (accountedUsd) => {
         const temporaryFile = `${budgetFile}.new`;
@@ -98,26 +106,42 @@ export default class LessonProvider implements ApiProvider {
       lesson = decodePublicLesson(saved.lesson);
       assertPublic(lesson, secrets);
     } else {
+      if (!teacher || !apiKey) throw new Error("Live teaching requires the live runtime.");
       lesson = await runLesson(input, teacher, apiKey, budget, secrets, options?.abortSignal);
     }
-    let judgements =
+    let judgements = unavailable(
       lesson.stop === "transfer_answered"
-        ? await judge(lesson.transcript, budget, options?.abortSignal)
-        : unavailable(lesson.stop === "round_limit" ? "incomplete_lesson" : lesson.stop);
+        ? "missing_judgement"
+        : lesson.stop === "round_limit"
+          ? "incomplete_lesson"
+          : lesson.stop,
+    );
+    let transferV2 = judgements.V2;
+    if (lesson.stop === "transfer_answered") {
+      ({ judgements, transferV2 } = await judge.grade(
+        lesson.transcript,
+        budget,
+        options?.abortSignal,
+      ));
+    }
     try {
-      assertPublic({ lesson, judgements }, secrets);
+      assertPublic({ lesson, judgements, transferV2 }, secrets);
     } catch {
       lesson = { stop: "technical_failure", rounds: lesson.rounds, transcript: [] };
       judgements = unavailable("technical_failure");
+      transferV2 = judgements.V2;
     }
     const result: TrialResult = {
       label: TRIAL,
+      rubricVersion: preregistration.version,
       arm,
       caseId,
       persona,
       lesson,
       judgeModel: JUDGE_MODEL,
       judgements,
+      transferV2,
+      cleanTransferPass: cleanTransferPass(judgements, transferV2),
     };
     writeFileSync(join(directory, `${caseKey}.json`), `${JSON.stringify(result, null, 2)}\n`, {
       flag: "wx",
@@ -131,12 +155,13 @@ export default class LessonProvider implements ApiProvider {
       TRIAL,
       `Lesson: ${lesson.stop} (${lesson.rounds} rounds)`,
       LIMITATION,
-      `Judge: ${JUDGE_MODEL}`,
+      `Judge: ${JUDGE_MODEL} / rubric ${preregistration.version}`,
+      `cleanTransferPass: ${result.cleanTransferPass.status}${result.cleanTransferPass.missing.length ? ` (${result.cleanTransferPass.missing.join(", ")})` : ""}`,
       ...lesson.transcript.map(
         (message) => `## ${citationId(message)} ${message.role}\n\n${message.text}`,
       ),
       "## Rubric",
-      ...Object.entries(judgements).map(([id, result]) =>
+      ...Object.entries({ ...judgements, transferV2 }).map(([id, result]) =>
         result.status === "unjudgeable"
           ? `- ${id}: unjudgeable (${[result.reason, ...(result.issues ?? [])].join("; ")})`
           : `- ${id}: ${result.status} — ${Object.entries(result.anchors)

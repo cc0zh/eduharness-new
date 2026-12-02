@@ -1,61 +1,90 @@
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import {
   type BlindCase,
-  meetsBlindRate,
-  meetsBothBlindConfirmations,
-  type PublicMessage,
+  blindInput,
   selectBlindCases,
+  summarizeBlind,
   validateBlindJudgement,
 } from "./blind.js";
 
-describe("blind audit contract", () => {
-  it("selects machine positives and both sides of every candidate gain pair", () => {
-    const cases: BlindCase[] = [
-      { arm: "B", caseId: "x", machineA2: false, agencyScore: 0 },
-      { arm: "S", caseId: "x", machineA2: false, agencyScore: 1 },
-      { arm: "B", caseId: "y", machineA2: false, agencyScore: 0 },
-      { arm: "S", caseId: "y", machineA2: true, agencyScore: 0 },
-      { arm: "C", caseId: "z", machineA2: true, agencyScore: 0 },
-    ];
-    expect(selectBlindCases(cases).map((row) => `${row.arm}/${row.caseId}`)).toEqual([
-      "B/x",
-      "S/x",
-      "S/y",
-      "C/z",
-    ]);
+it("selects all machine positives and both sides of paired net gains, not unknown baselines", () => {
+  const cases: BlindCase[] = [
+    { arm: "B", caseId: "x", machine: "false", blind: "false" },
+    { arm: "S", caseId: "x", machine: "true", blind: "true" },
+    { arm: "B", caseId: "y", machine: "unjudgeable" },
+    { arm: "S", caseId: "y", machine: "true" },
+    { arm: "C", caseId: "x", machine: "true" },
+  ];
+  expect(selectBlindCases(cases).map(({ arm, caseId }) => `${arm}/${caseId}`)).toEqual([
+    "B/x",
+    "S/x",
+    "S/y",
+    "C/x",
+  ]);
+  expect(summarizeBlind(cases)).toMatchObject({
+    completeN: 2,
+    indeterminateN: 46,
+    kappa: null,
+    positive: { denominator: 3, hits: 1, pass: false },
+    pairedNet: { denominator: 1, hits: 1, pass: true },
+    c: { unresolved: 1, pass: null },
   });
+});
 
-  it("requires verbatim learner-origin evidence and valid message numbers", () => {
-    const messages: PublicMessage[] = Array.from({ length: 9 }, (_, index) => ({
-      n: index + 1,
-      role: index % 2 === 0 ? "learner" : "teacher",
-      text: `message ${index + 1}`,
-    }));
-    const judgement = {
-      originWithReason: "yes" as const,
-      independentExecution: "yes" as const,
-      choice: { n: 7, quote: "message 7" },
-      execution: { n: 9, quote: "message 9" },
-      teacherPrior: { n: 4, quote: "message 4" },
-      reason: "same method and independent execution",
-    };
-    expect(validateBlindJudgement(judgement, messages)).toEqual([]);
-    expect(
-      validateBlindJudgement({ ...judgement, choice: { n: 7, quote: "not verbatim" } }, messages),
-    ).toContain("choice: quote is not verbatim");
-  });
-
-  it("requires both non-empty 90 percent confirmation denominators", () => {
-    expect(meetsBlindRate(0, 0)).toBe(false);
-    expect(meetsBlindRate(8, 9)).toBe(false);
-    expect(meetsBlindRate(9, 9)).toBe(true);
-    expect(
-      meetsBothBlindConfirmations({
-        positiveHits: 9,
-        positiveDenominator: 9,
-        pairedNetHits: 0,
-        pairedNetDenominator: 0,
+it("uses a full 48-entry 3-arm table and never substitutes accuracy for undefined kappa", () => {
+  const cases = Array.from({ length: 16 }, (_, index) =>
+    (["S", "B", "C"] as const).map(
+      (arm): BlindCase => ({
+        arm,
+        caseId: String(index),
+        machine: arm === "S" ? "true" : "false",
+        blind: arm === "S" ? "true" : "false",
       }),
-    ).toBe(false);
+    ),
+  ).flat();
+  expect(summarizeBlind(cases)).toMatchObject({
+    completeN: 48,
+    machineYesBlindYes: 16,
+    machineNoBlindNo: 32,
+    kappa: 1,
+    kappaPass: true,
   });
+  expect(
+    summarizeBlind(cases.map((r) => ({ ...r, machine: "true", blind: "true" }))).kappa,
+  ).toBeNull();
+  expect(summarizeBlind([])).toMatchObject({
+    positive: { pass: false },
+    pairedNet: { pass: false },
+  });
+});
+
+it("reviews the full public record and rejects a fabricated transfer quote", () => {
+  const publicDialogue = [
+    { id: "1", role: "learner", text: "Start." },
+    { id: "2", role: "teacher", text: "Changed task?" },
+    { id: "3", role: "learner", text: "Because the sample space changes." },
+  ] as const;
+  const falseRow = { status: "false", anchors: null };
+  const v2 = {
+    status: "true",
+    anchors: {
+      prompt: { ref: "#2", quote: "Changed task?" },
+      response: { ref: "#3", quote: "Because the sample space changes." },
+    },
+  };
+  const raw = { judgements: { M0: falseRow, P0: falseRow, P1: falseRow, V2: v2 }, transferV2: v2 };
+  expect(blindInput(publicDialogue).dialogue.map(({ ref }) => ref)).toEqual(["#1", "#2", "#3"]);
+  expect(validateBlindJudgement(raw, publicDialogue).endpoint.status).toBe("true");
+  expect(
+    validateBlindJudgement(
+      {
+        ...raw,
+        transferV2: {
+          ...v2,
+          anchors: { ...v2.anchors, response: { ref: "#3", quote: "fabricated" } },
+        },
+      },
+      publicDialogue,
+    ).endpoint.status,
+  ).toBe("unjudgeable");
 });

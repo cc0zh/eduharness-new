@@ -2,159 +2,166 @@ import { createModels, type Tool } from "@earendil-works/pi-ai";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 import type { LiveBudget } from "../../apps/server/src/live-budget.js";
 import type { EvalTranscriptMessage } from "../../packages/core/src/index.js";
-import { dependencyGates, rubricItems } from "../../packages/core/src/rubric/items.js";
-import { citationId } from "../trial.js";
-import { type Anchor, unavailable, validateJudgements } from "./anchors.js";
-import { BINARY_JUDGE_PROMPT_PREFIX } from "./prompts.js";
+import { activeDimensions, itemsForDimension } from "./active-rubric.js";
+import {
+  type Judgement,
+  type Judgements,
+  unavailable,
+  validateJudgements,
+  validateTransfer,
+} from "./anchors.js";
+import { evidenceCatalog } from "./passages.js";
+import { buildBinaryJudgePrompt } from "./prompts.js";
 
 export const JUDGE_MODEL = "qwen/qwen3.5-flash-02-23";
-const MAX_OUTPUT = 4096;
+const MAX_OUTPUT = 1536;
 
-const submitRubric = (passageIds: string[]): Tool => ({
-  name: "submit_rubric",
-  description: "Submit 19 evidence-based decisions.",
-  parameters: {
+function submitRubric(itemIds: string[], passageIds: string[], includeTransfer: boolean): Tool {
+  const anchor = {
     type: "object",
     properties: {
-      decisions: {
-        type: "array",
-        items: {
-          type: "object",
-          properties: {
-            itemId: { type: "string", enum: rubricItems.map(({ itemId }) => itemId) },
-            status: { type: "string", enum: ["yes", "no", "unjudgeable"] },
-            anchors: {
-              type: "array",
-              items: {
+      slot: { type: "string" },
+      passage: { type: "string", enum: passageIds },
+      through: { type: "string", enum: passageIds },
+    },
+    required: ["slot", "passage"],
+    additionalProperties: false,
+  };
+  const fields = {
+    status: { type: "string", enum: ["yes", "no", "unjudgeable"] },
+    anchors: { anyOf: [{ type: "array", items: anchor }, { type: "null" }] },
+  };
+  return {
+    name: "submit_rubric",
+    description: `Submit evidence decisions for ${itemIds.join(", ")}${includeTransfer ? " and the separate transferV2 decision" : ""}.`,
+    parameters: {
+      type: "object",
+      properties: {
+        decisions: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: { itemId: { type: "string", enum: itemIds }, ...fields },
+            required: ["itemId", "status", "anchors"],
+            additionalProperties: false,
+          },
+        },
+        ...(includeTransfer
+          ? {
+              transferV2: {
                 type: "object",
-                properties: {
-                  slot: { type: "string" },
-                  passage: { type: "string", enum: passageIds },
-                },
-                required: ["slot", "passage"],
+                properties: fields,
+                required: ["status", "anchors"],
                 additionalProperties: false,
               },
-            },
-          },
-          required: ["itemId", "status", "anchors"],
-          additionalProperties: false,
-        },
+            }
+          : {}),
       },
+      required: includeTransfer ? ["decisions", "transferV2"] : ["decisions"],
+      additionalProperties: false,
     },
-    required: ["decisions"],
-    additionalProperties: false,
-  },
-});
-
-function entries(value: unknown): Record<string, unknown>[] {
-  return Array.isArray(value)
-    ? value.filter(
-        (row): row is Record<string, unknown> =>
-          !!row && typeof row === "object" && !Array.isArray(row),
-      )
-    : [];
+  };
 }
 
-function decode(value: unknown, quotes: ReadonlyMap<string, Anchor>) {
-  const rows = new Map<string, unknown>();
-  for (const { itemId, status, anchors } of entries(value)) {
-    if (typeof itemId !== "string") continue;
-    if (rows.has(itemId)) {
-      rows.set(itemId, null);
-      continue;
-    }
-    const citations = new Map<string, unknown>();
-    for (const { slot, passage } of entries(anchors)) {
-      const key = typeof slot === "string" ? slot : "";
-      const anchor = typeof passage === "string" ? quotes.get(passage) : undefined;
-      citations.set(key, citations.has(key) ? {} : (anchor ?? {}));
-    }
-    rows.set(itemId, {
-      status: status === "yes" ? "true" : status === "no" ? "false" : status,
-      anchors: Object.fromEntries(citations),
-    });
-  }
-  return Object.fromEntries(rows);
-}
+const object = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
 
-const sentences = new Intl.Segmenter("zh", { granularity: "sentence" });
-
-function evidenceCatalog(messages: readonly EvalTranscriptMessage[]) {
-  const quotes = new Map<string, Anchor>();
-  const dialogue = messages.map((message) => {
-    const ref = citationId(message);
-    const passages = message.text
-      .split("\n")
-      .flatMap((line) =>
-        [...sentences.segment(line)].map(({ segment }) => segment.trim()).filter(Boolean),
+function decodeRow(row: Record<string, unknown>, catalog: ReturnType<typeof evidenceCatalog>) {
+  const citations = new Map<string, unknown>();
+  if (Array.isArray(row.anchors))
+    for (const value of row.anchors) {
+      const citation = object(value);
+      const key = typeof citation?.slot === "string" ? citation.slot : "";
+      citations.set(
+        key,
+        citations.has(key) ? {} : (catalog.resolve(citation?.passage, citation?.through) ?? {}),
       );
-    const segments = Object.fromEntries(
-      passages.map((text, index) => {
-        const id = `${ref}.${index + 1}`;
-        quotes.set(id, { ref, quote: text });
-        return [id, text];
-      }),
-    );
-    return { ref, role: message.role, segments };
-  });
-  return { dialogue, quotes };
+    }
+  return {
+    status: row.status === "yes" ? "true" : row.status === "no" ? "false" : row.status,
+    anchors: Array.isArray(row.anchors)
+      ? Object.fromEntries(citations)
+      : row.anchors === null
+        ? null
+        : undefined,
+  };
 }
+
+export type GradedLesson = { judgements: Judgements; transferV2: Judgement };
 
 export function createJudge(apiKey: string) {
   const models = createModels();
   models.setProvider(openrouterProvider());
   const model = models.getModel("openrouter", JUDGE_MODEL);
   if (!model) throw new Error("Configured judge is missing from the pi-ai registry.");
-  return async (
-    messages: readonly EvalTranscriptMessage[],
-    budget: LiveBudget,
-    signal?: AbortSignal,
-  ) => {
-    if (budget.stopped) return unavailable("budget");
-    const options = { apiKey, maxTokens: MAX_OUTPUT, maxRetries: 0, timeoutMs: 60_000, signal };
-    const charge = budget.request("judge", MAX_OUTPUT, options, model);
-    try {
-      const { dialogue, quotes } = evidenceCatalog(messages);
-      const tool = submitRubric([...quotes.keys()]);
-      const lastThird = Math.floor((messages.length * 2) / 3) + 1;
-      const instruction = [
-        BINARY_JUDGE_PROMPT_PREFIX,
-        "Call submit_rubric once with one decisions row per item. For yes fill every required slot; omit unused optional slots. For no cite a relevant in-scope turn in one or more of the item's slots (e.g. the actual opening, or the last-third learner turn that shows the method was not independent). If there is no relevant turn, use unjudgeable and an empty anchors array. A passage ID starts with the exact #n of its message: {slot:'choice',passage:'#7.1'} cites the first passage of #7. Select from the supplied IDs. Use the same shared anchor when required.",
-        `Positive dependency gates: ${JSON.stringify(dependencyGates)}. M1/M2/M3 misconception must match M0; R1 oldFrame and blocked must match R0; R2 newFrame must match R1. When M2 and M3 are both true the solution must precede the repair. A2 is only eligible from #${lastThird} onward; check earlier messages for who supplied the method. P3 rescue must be the next reply to pending. When V1 and V2 are both true, the V2 response must follow the V1 prompt.`,
-        ...rubricItems.map(
-          ({ itemId, text, evidence, optional }) =>
-            `${itemId}: ${text} Slots: ${Object.entries(evidence)
-              .map(
-                ([slot, role]) =>
-                  `${slot}=${role}${(optional as readonly string[]).includes(slot) ? " (optional)" : ""}`,
-              )
-              .join(", ")}.`,
-        ),
-      ].join("\n");
-      const response = await models.completeSimple(
-        model,
-        {
-          systemPrompt: instruction,
-          tools: [tool],
-          messages: [
-            {
-              role: "user",
-              content: JSON.stringify(dialogue),
-              timestamp: Date.now(),
-            },
-          ],
-        },
-        { ...options, fetch: charge.fetch },
-      );
-      charge.settle(response.usage);
-      if (response.stopReason !== "toolUse")
-        return unavailable(budget.stopped ? "budget" : "technical_failure");
-      const calls = response.content.filter((part) => part.type === "toolCall");
-      if (calls.length !== 1 || calls[0].name !== tool.name)
-        return unavailable("technical_failure");
-      return validateJudgements(decode(calls[0].arguments.decisions, quotes), messages);
-    } catch {
-      return unavailable(budget.stopped ? "budget" : "technical_failure");
-    }
+  return {
+    model,
+    async grade(
+      messages: readonly EvalTranscriptMessage[],
+      budget: LiveBudget,
+      signal?: AbortSignal,
+    ): Promise<GradedLesson> {
+      const catalog = evidenceCatalog(messages);
+      const dialogue = JSON.stringify(catalog.dialogue);
+      const judgements = unavailable("missing_judgement");
+      let transferV2: Judgement = judgements.V2;
+      for (const dimension of activeDimensions) {
+        const items = itemsForDimension(dimension).map(({ itemId }) => itemId);
+        const includeTransfer = dimension === "verification_or_transfer";
+        const raw: Record<string, unknown> = {};
+        let transfer: unknown;
+        let failure = budget.stopped ? unavailable("budget") : undefined;
+        if (!failure) {
+          const options = {
+            apiKey,
+            maxTokens: MAX_OUTPUT,
+            maxRetries: 0,
+            timeoutMs: 60_000,
+            signal,
+          };
+          const charge = budget.request("judge", MAX_OUTPUT, options, model);
+          const tool = submitRubric(items, catalog.ids, includeTransfer);
+          try {
+            const response = await models.completeSimple(
+              model,
+              {
+                systemPrompt: buildBinaryJudgePrompt(dimension),
+                tools: [tool],
+                messages: [{ role: "user", content: dialogue, timestamp: Date.now() }],
+              },
+              { ...options, fetch: charge.fetch },
+            );
+            charge.settle(response.usage);
+            const calls = response.content.filter((part) => part.type === "toolCall");
+            if (
+              response.stopReason !== "toolUse" ||
+              calls.length !== 1 ||
+              calls[0].name !== tool.name
+            ) {
+              failure = unavailable(budget.stopped ? "budget" : "technical_failure");
+            } else {
+              const args = calls[0].arguments;
+              if (Array.isArray(args.decisions))
+                for (const value of args.decisions) {
+                  const row = object(value);
+                  const id = items.find((item) => item === row?.itemId);
+                  if (id && row) raw[id] = Object.hasOwn(raw, id) ? null : decodeRow(row, catalog);
+                }
+              const extra = object(args.transferV2);
+              if (extra && includeTransfer) transfer = decodeRow(extra, catalog);
+            }
+          } catch {
+            failure = unavailable(budget.stopped ? "budget" : "technical_failure");
+          }
+        }
+        const checked = failure ?? validateJudgements(raw, messages);
+        for (const id of items) judgements[id] = checked[id];
+        if (includeTransfer)
+          transferV2 = failure?.V2 ?? validateTransfer(transfer, messages, checked.V2);
+      }
+      return { judgements, transferV2 };
+    },
   };
 }

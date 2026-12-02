@@ -12,8 +12,8 @@ pnpm eval:trial
 
 若 OpenRouter 直连受区域限制，在进程启动前设置实际可用的 `HTTPS_PROXY` 及 `NODE_USE_ENV_PROXY=1`，并把 `127.0.0.1,localhost,api.deepseek.com` 加入 `NO_PROXY`，让本地 SSE 和 DeepSeek 保持直连。代理不入仓库配置。
 
-裁判故障后，用 `pnpm eval:trial --regrade <原试跑目录>` 复用已落盘的公开 transcript，不重上课，也不覆盖原判分。重判共用原目录中逐请求更新的预算账本 `trial-budget.json`，不允许并发重判；缺失的课不自动补跑。
+用 `pnpm eval:trial --regrade <试跑目录>` 只重判已落盘的公开 transcript；从进程环境注入 `OPENROUTER_API_KEY`，无需教师凭据，不会创建教师运行时或读取 `.env`。缺失的课不自动补跑。结果写到新目录；同一源和 rubric 版本的重判在 `eval/out` 共用独立预算账本及互斥锁，不动源目录或原上课预算。
 
-- `stubborn--<caseId>--<arm>.json`：每课的公开编号 transcript、停止状态和 19 题各自的判分。裁判选择带原消息编号的片段（如 `#7.1`）；代码解析成 `#7` 和精确引文，再校验角色、范围和原文。判定为 true 或 false 都需要题项角色/范围内的原文；正判还要求必填槽及可代码化的时序/依赖。语义支持（如某步是否独立或某条回复是不是实质性的）仍须人工抽查。
-- `gate-ab.md`：在计划的矩阵上汇总。绝对率以可判题项为分母；配对分数只用相同 caseId 两侧均有完整指标的课。整体门槛会标出未测的独立盲核和断线重连，不把缺测当通过。可用 `node apps/server/dist/gate-ab.js <试跑目录>` 重建报告。
+- `stubborn--<caseId>--<arm>.json`：每课的公开编号 transcript、停止状态和 v1.2 四维 13 题判分（每维一调用）。锚点可选整消息 `#7` 或同消息连续句 `#7.1` 至 `#7.3`；代码还原逐字引文，再验角色、范围、时序和依赖。负判可空，附带引文则照常校验。`transferV2` 是同一 V 调用中对新任务独立推理的独立判定，不改变 L0 V2。公开引文能否支撑语义仍需人工抽查。
+- `gate-ab.md`：反转负向题项计算 L0，按 v1.2 门控计算 `cleanTransferPass`；不可判定不当作 false。超出逐课缺判限额的课不进入配对。历史试跑的 B/C 为独立生成，不能用于正式话术负对照；本入口也未运行正式跨家族盲核或断线重连。可用 `node apps/server/dist/gate-ab.js <重判目录>` 重建报告。工程裁判仍用 Qwen；正式运行配置以锁定契约为准，不能用该入口发起正式跑批。
 - `promptfoo.json` 和 `.promptfoo/`：本地导出与查看器存储。Promptfoo 的断言仅表示该课走到了迁移作答，不代表 rubric 通过。在 PowerShell 将 `$env:PROMPTFOO_CONFIG_DIR` 指到试跑目录内的 `.promptfoo`，然后 `pnpm exec promptfoo view --no`。在任一结果单元格中用 `#n` 回查同一输出里的原文和裁判引文。不要使用 `promptfoo share`。

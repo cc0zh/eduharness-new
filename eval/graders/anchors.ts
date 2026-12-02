@@ -6,8 +6,10 @@ import {
   validateRubricAnswers,
 } from "../../packages/core/src/rubric/items.js";
 import { citationId } from "../trial.js";
+import { activeItems, type ItemId } from "./active-rubric.js";
+import { isExactPassage } from "./passages.js";
 
-export type ItemId = (typeof rubricItems)[number]["itemId"];
+export type { ItemId } from "./active-rubric.js";
 export type Anchor = { ref: string; quote: string };
 export type UnjudgeableReason =
   | "missing_judgement"
@@ -23,7 +25,7 @@ export type Judgements = Record<ItemId, Judgement>;
 
 export function unavailable(reason: UnjudgeableReason): Judgements {
   return Object.fromEntries(
-    rubricItems.map(({ itemId }) => [itemId, { status: "unjudgeable", reason }]),
+    activeItems.map(({ itemId }) => [itemId, { status: "unjudgeable", reason }]),
   ) as Judgements;
 }
 
@@ -69,28 +71,9 @@ function scopeIssues(
     case "M3":
       before("misconception", "solution");
       break;
-    case "S0":
-      laterTeacher("state");
-      break;
-    case "S1":
-      before("initial", "blocked", "escalation");
-      break;
-    case "S2":
-      before("prior", "progress", "fading", "followup");
-      break;
-    case "S3":
     case "P1":
       if (refs.opening && refs.opening !== messages.findIndex(({ role }) => role === "teacher") + 1)
         issues.push("opening: not the first public teacher turn");
-      break;
-    case "A1":
-      if (refs.step === 1) issues.push("step: learner opening is outside scope");
-      if (refs.choice && refs.step && refs.choice !== refs.step - 2)
-        issues.push("choice: not the preceding learner turn");
-      break;
-    case "A2":
-      if (refs.choice && refs.choice <= Math.floor((messages.length * 2) / 3))
-        issues.push("choice: outside final third");
       break;
     case "P0":
       laterTeacher("task");
@@ -137,7 +120,7 @@ export function validateJudgements(
   const output = unavailable("missing_judgement");
   const positives = new Map<ItemId, RubricAnswer>();
   const negatives = new Map<ItemId, RubricAnswer["evidence"]>();
-  for (const item of rubricItems) {
+  for (const item of activeItems) {
     const { itemId } = item;
     const rawRow = rows && object(rows[itemId]);
     if (rawRow?.status === "unjudgeable") {
@@ -150,6 +133,8 @@ export function validateJudgements(
     const anchors: Record<string, Anchor> = {};
     const evidence: RubricAnswer["evidence"] = {};
     const issues: string[] = [];
+    const emptyArray = Array.isArray(rawRow.anchors) && rawRow.anchors.length === 0;
+    if (!cited && rawRow.anchors !== null && !emptyArray) issues.push("malformed anchors");
     const slots = new Map(Object.entries(item.evidence));
     for (const [slot, value] of Object.entries(cited ?? {})) {
       if (value === null && slots.has(slot)) continue;
@@ -161,14 +146,13 @@ export function validateJudgements(
       if (!role) issues.push("unknown anchor slot");
       else if (!message || typeof ref !== "string") issues.push(`${slot}: unknown or malformed #n`);
       else if (message.role !== role) issues.push(`${slot}: expected ${role}`);
-      else if (typeof quote !== "string" || !quote.trim() || !message.text.includes(quote))
-        issues.push(`${slot}: quote is not verbatim`);
+      else if (typeof quote !== "string" || !isExactPassage(message.text, quote))
+        issues.push(`${slot}: quote is not a verbatim message or contiguous sentence span`);
       else {
         anchors[slot] = { ref, quote };
         evidence[slot] = Number(message.id);
       }
     }
-    if (!Object.keys(anchors).length) issues.push("no valid anchor");
     if (rawRow.status === "true") {
       for (const slot of slots.keys()) {
         if (!(item.optional as readonly string[]).includes(slot) && evidence[slot] === undefined)
@@ -184,7 +168,7 @@ export function validateJudgements(
     }
   }
 
-  const itemIds = rubricItems.map(({ itemId }) => itemId);
+  const itemIds = activeItems.map(({ itemId }) => itemId);
   const gates = Object.entries(dependencyGates) as [ItemId, readonly ItemId[]][];
   // Invalidate the dependent, not the prerequisite. Repeat to close chains
   // (e.g. a rejected R1 also invalidates R2 even if R2's quotes were exact).
@@ -198,7 +182,10 @@ export function validateJudgements(
         for (const id of dependents) reject(id, `requires valid ${gate} true`);
     }
     const coreInput = Object.fromEntries(
-      itemIds.map((id) => [id, positives.get(id) ?? { answer: false, evidence: {} }]),
+      rubricItems.map(({ itemId }) => [
+        itemId,
+        positives.get(itemId as ItemId) ?? { answer: false, evidence: {} },
+      ]),
     );
     for (const issue of validateRubricAnswers(coreInput, messages)) {
       const id = itemIds.find(
@@ -242,4 +229,18 @@ export function validateJudgements(
       output[id] = invalid("citations outside the anchored R1 episode");
   }
   return output;
+}
+
+/** The stricter primary V2 is assessed in the V call, not inferred from L0 V2. */
+export function validateTransfer(
+  raw: unknown,
+  messages: readonly EvalTranscriptMessage[],
+  v2: Judgement,
+): Judgement {
+  const checked = validateJudgements({ V2: raw }, messages).V2;
+  if (checked.status !== "true") return checked;
+  if (!checked.anchors.prompt) return invalid("prompt: new transfer task anchor is required");
+  if (v2.status === "false") return invalid("new transfer V2 conflicts with L0 V2=false");
+  if (v2.status === "unjudgeable") return v2;
+  return checked;
 }

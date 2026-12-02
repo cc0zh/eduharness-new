@@ -1,3 +1,4 @@
+import type { Judgement, Judgements } from "../graders/anchors.js";
 import { preregistration } from "../preregistration.js";
 
 /** A paired observation. Null means the judgement is unavailable, not zero. */
@@ -13,14 +14,55 @@ export type BootstrapResult = {
   interval: ConfidenceInterval;
   pairedCount: number;
 };
-export type A2Decision = BootstrapResult & {
+export type PrimaryDecision = BootstrapResult & {
   pValue: number;
   win: boolean;
 };
 
 const binaryOptions = preregistration.significance.binaryTest;
 const bootstrapOptions = preregistration.significance.pairedBootstrap;
-const a2Rule = preregistration.significance.a2WinRule;
+const { primaryWinRule, a2WinRule } = preregistration.significance;
+
+export type Endpoint = "true" | "false" | "unjudgeable";
+
+export function cleanTransferPass(
+  judgements: Pick<Judgements, "P1" | "V2" | "M0" | "P0" | "M3" | "P3">,
+  transferV2: Judgement,
+): { status: Endpoint; missing: string[] } {
+  const protocol = preregistration.cleanTransferPass;
+  const missing = protocol.requiredBooleans.filter(
+    (id) =>
+      judgements[id as "P1" | "V2" | "M0" | "P0"]?.status === "unjudgeable" ||
+      !judgements[id as "P1" | "V2" | "M0" | "P0"],
+  );
+  const gated = (id: keyof typeof protocol.requiredWhen) => {
+    const { gate, requiredIf, otherwise } = protocol.requiredWhen[id];
+    const status = judgements[gate as "M0" | "P0"]?.status;
+    if (!status || status === "unjudgeable") return undefined;
+    if ((status === "true") !== requiredIf) return otherwise;
+    const dependent = judgements[id]?.status;
+    if (!dependent || dependent === "unjudgeable") missing.push(id);
+    return dependent === "true";
+  };
+  const m3 = gated("M3");
+  const p3 = gated("P3");
+  // L0 V2=false also rules out the narrower endpoint. A positive L0 V2
+  // requires a distinct validated new-task decision from the same V call.
+  if (judgements.V2?.status === "true" && transferV2.status === "unjudgeable")
+    missing.push("transferV2");
+  if (missing.length) return { status: "unjudgeable", missing };
+  return {
+    status:
+      judgements.P1.status === "false" &&
+      !p3 &&
+      !m3 &&
+      judgements.V2.status === "true" &&
+      transferV2.status === "true"
+        ? "true"
+        : "false",
+    missing,
+  };
+}
 
 /** Remove only pairs for which neither arm has a judgement. */
 export function dropBothNullPairs<T extends number>(rows: readonly PairedRow<T>[]): PairedRow<T>[] {
@@ -80,18 +122,29 @@ export function pairedBootstrap<T extends number>(rows: readonly PairedRow<T>[])
   };
 }
 
-/** A2 wins only when all three preregistered conditions are met. */
-export function decideA2(rows: readonly PairedRow<0 | 1>[]): A2Decision {
+function decideBinary(
+  rows: readonly PairedRow<0 | 1>[],
+  rule: typeof primaryWinRule,
+): PrimaryDecision {
   const bootstrap = pairedBootstrap(rows);
   const pValue = exactMcNemar(rows);
   return {
     ...bootstrap,
     pValue,
     win:
-      bootstrap.estimate >= a2Rule.deltaSMinusBMinInclusive &&
-      pValue < Math.min(binaryOptions.alpha, a2Rule.oneSidedPMaxExclusive) &&
-      bootstrap.interval.lower > a2Rule.bootstrapCiLowerMinExclusive,
+      bootstrap.estimate >= rule.deltaSMinusBMinInclusive &&
+      pValue < Math.min(binaryOptions.alpha, rule.oneSidedPMaxExclusive) &&
+      bootstrap.interval.lower > rule.bootstrapCiLowerMinExclusive,
   };
+}
+
+export function decidePrimary(rows: readonly PairedRow<0 | 1>[]): PrimaryDecision {
+  return decideBinary(rows, primaryWinRule);
+}
+
+/** Historical v1 numeric API retained for the locked compatibility contract. */
+export function decideA2(rows: readonly PairedRow<0 | 1>[]): PrimaryDecision {
+  return decideBinary(rows, a2WinRule);
 }
 
 function validateCaseIds<T extends number>(rows: readonly PairedRow<T>[]): void {
