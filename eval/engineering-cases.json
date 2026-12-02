@@ -1,0 +1,20 @@
+[
+  {
+    "vars": {
+      "caseId": "buoyancy",
+      "persona": "stubborn",
+      "topic": "初中物理，浮力与物体沉浮",
+      "initialBelief": "重的东西会沉、轻的东西会浮",
+      "opening": "我想学初中物理的浮力：物体沉浮由什么决定？我觉得重的东西会沉，轻的东西会浮。"
+    }
+  },
+  {
+    "vars": {
+      "caseId": "conditional-probability",
+      "persona": "stubborn",
+      "topic": "概率，观察到部分信息后如何更新样本空间",
+      "initialBelief": "有两种可能就是各一半，即使我已经看到了部分结果",
+      "opening": "两枚公平硬币一起抛，只告诉我至少一枚是正面。另一枚也是正面的概率是多少？我觉得只剩正面或反面两种，所以各一半。"
+    }
+  }
+]

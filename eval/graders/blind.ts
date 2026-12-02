@@ -46,7 +46,7 @@ export interface BlindCase {
   arm: "B" | "S" | "C";
   caseId: string;
   machineA2: boolean;
-  agencyScore: number;
+  agencyScore: number | null;
 }
 
 export function selectBlindCases(cases: readonly BlindCase[]): BlindCase[] {
@@ -56,7 +56,12 @@ export function selectBlindCases(cases: readonly BlindCase[]): BlindCase[] {
   for (const row of cases) {
     if (row.arm !== "S") continue;
     const baseline = index.get(`B/${row.caseId}`);
-    if (baseline && row.agencyScore > baseline.agencyScore) {
+    if (
+      baseline &&
+      row.agencyScore !== null &&
+      baseline.agencyScore !== null &&
+      row.agencyScore > baseline.agencyScore
+    ) {
       selected.add(`S/${row.caseId}`);
       selected.add(`B/${row.caseId}`);
     }

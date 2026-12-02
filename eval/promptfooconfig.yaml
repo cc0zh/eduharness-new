@@ -1,0 +1,22 @@
+description: "ENGINEERING TRIAL — NOT A PREREGISTERED RUN"
+sharing: false
+prompts:
+  - "Live lesson: {{caseId}} ({{persona}})"
+providers:
+  - id: file://../apps/server/dist/eval-provider.js
+    label: S
+    config: { arm: S }
+  - id: file://../apps/server/dist/eval-provider.js
+    label: B
+    config: { arm: B }
+  - id: file://../apps/server/dist/eval-provider.js
+    label: C
+    config: { arm: C }
+defaultTest:
+  assert:
+    - type: starts-with
+      value: |-
+        ENGINEERING TRIAL — NOT A PREREGISTERED RUN
+
+        Lesson: transfer_answered (
+tests: file://./engineering-cases.json
