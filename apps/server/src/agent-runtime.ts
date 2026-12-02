@@ -32,6 +32,10 @@ export interface ServerRuntime {
   model: Model<Api>;
   streamFn: StreamFn;
   thinkingLevel?: ThinkingLevel;
+  /** Only an isolated experiment host marks its own cancellations as injections. */
+  abortExperiment?: boolean;
+  /** Observer for an executing tool; the live harness can hold one call for a disconnect. */
+  onToolExecuting?(toolCallId: string, toolName: string): void | Promise<void>;
   onRunError?(runId: string, error: unknown): void;
   /** Optional trusted, structured judgment. Undefined is not a judgment. */
   judgeAnswer?(question: NonNullable<LessonState["suspended"]>): boolean | undefined;
@@ -45,6 +49,8 @@ export function createRunAgent(
   history: NativeMessage[],
   initialLesson: LessonState,
   thinkingLevel?: ThinkingLevel,
+  onToolExecuting?: ServerRuntime["onToolExecuting"],
+  alreadyCommitted?: (toolCallId: string) => boolean,
 ) {
   let lesson = { ...initialLesson, turnsInPhase: (initialLesson.turnsInPhase ?? 0) + 1 };
   let pending: PendingQuestion | undefined;
@@ -52,6 +58,7 @@ export function createRunAgent(
 
   function suspend(name: PendingQuestion["toolName"], id: string, args: unknown) {
     if (!teacher.suspensionEnabled) return result("Question posted.");
+    if (alreadyCommitted?.(id)) throw new Error("Question toolCallId was already committed.");
     const event = { ...(args as object), type: name } as Extract<CheckEvent, { type: typeof name }>;
     const next = applyCheckTransition(lesson, event);
     if (next === lesson || !next.suspended) throw new Error("Cannot open another question now.");
@@ -111,6 +118,8 @@ export function createRunAgent(
       signal?.throwIfAborted();
       const handler = Object.hasOwn(handlers, tool.name) ? handlers[tool.name] : undefined;
       if (!handler) throw new Error(`Teacher tool '${tool.name}' has no bound runtime handler.`);
+      await onToolExecuting?.(id, tool.name);
+      signal?.throwIfAborted();
       return handler(id, args);
     },
   }));

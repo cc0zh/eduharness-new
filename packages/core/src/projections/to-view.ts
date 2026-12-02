@@ -8,9 +8,26 @@ import type {
   SessionRecord,
 } from "../types.js";
 
+type PublicMedia =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
+type PublicCall = {
+  type: "toolCall";
+  id: string;
+  name: string;
+  arguments: Record<string, JsonValue>;
+};
+type XrayRecord = Pick<PersistedMessage, "sessionId" | "messageId" | "seq"> & {
+  message: { timestamp: number } & (
+    | { role: "user"; content: string | PublicMedia[] }
+    | { role: "assistant"; content: (PublicMedia | PublicCall)[] }
+    | { role: "toolResult"; toolCallId: string; toolName: string; content: PublicMedia[] }
+  );
+};
+
 export interface ViewProjection {
   readonly dialogue: readonly { role: "assistant" | "user"; text: string }[];
-  readonly xray: readonly PersistedMessage[];
+  readonly xray: readonly XrayRecord[];
   readonly phase: LessonPhase;
 }
 
@@ -42,14 +59,11 @@ function uniqueRecords(
   });
 }
 
-function cloneValue<T>(value: T): T {
-  if (Array.isArray(value)) return value.map((item) => cloneValue(item)) as T;
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, child]) => [key, cloneValue(child)]),
-    ) as T;
-  }
-  return value;
+function publicMedia(block: ContentBlock): PublicMedia[] {
+  if (block.type === "text") return [{ type: "text", text: block.text }];
+  if (block.type === "image")
+    return [{ type: "image", data: block.data, mimeType: block.mimeType }];
+  return [];
 }
 
 function textFromUser(message: Extract<NativeMessage, { role: "user" }>): string {
@@ -61,18 +75,38 @@ function textFromUser(message: Extract<NativeMessage, { role: "user" }>): string
 function learnerSafeRecord(
   record: PersistedMessage,
   failed: ReadonlySet<string>,
-): PersistedMessage | undefined {
-  const message = record.message;
-  if (message.role === "toolResult") {
+): XrayRecord | undefined {
+  const { message, sessionId, messageId, seq } = record;
+  const envelope = { sessionId, messageId, seq };
+  const { role, timestamp } = message;
+  if (role === "toolResult") {
     if (message.isError || !getToolVisibility(message.toolName)?.showResult) return undefined;
     return {
-      ...record,
-      message: { ...message, details: undefined, usage: undefined },
+      ...envelope,
+      message: {
+        role,
+        timestamp,
+        toolCallId: message.toolCallId,
+        toolName: message.toolName,
+        content: message.content.flatMap(publicMedia),
+      },
     };
   }
-  if (message.role !== "assistant") return cloneValue(record);
-  const content = message.content.flatMap<ContentBlock>((block): ContentBlock[] => {
-    if (block.type === "text" || block.type === "image") return [block];
+  if (role === "system") return undefined;
+  if (role === "user")
+    return {
+      ...envelope,
+      message: {
+        role,
+        timestamp,
+        content:
+          typeof message.content === "string"
+            ? message.content
+            : message.content.flatMap(publicMedia),
+      },
+    };
+  const content = message.content.flatMap<PublicMedia | PublicCall>((block) => {
+    if (block.type === "text" || block.type === "image") return publicMedia(block);
     if (
       block.type !== "toolCall" ||
       block.argumentsError ||
@@ -92,13 +126,13 @@ function learnerSafeRecord(
         typeof value === "string" ||
         (Array.isArray(value) && value.every((item) => typeof item === "string"))
       )
-        visibleArgs[key] = value;
+        visibleArgs[key] = typeof value === "string" ? value : [...value];
     }
     if (Object.keys(visibleArgs).length === 0) return [];
-    return [{ ...block, arguments: visibleArgs }];
+    return [{ type: "toolCall", id: block.id, name: block.name, arguments: visibleArgs }];
   });
   if (content.length === 0) return undefined;
-  return { ...record, message: { ...message, content } };
+  return { ...envelope, message: { role, timestamp, content } };
 }
 
 export function projectView(
@@ -107,13 +141,10 @@ export function projectView(
 ): ViewProjection {
   const unique = uniqueRecords(records, session.sessionId);
   const failed = failedToolCalls(unique);
-  const revealed = session.status === "completed";
-  const xray = revealed
-    ? unique.map((record) => cloneValue(record))
-    : unique.flatMap((record) => {
-        const safe = learnerSafeRecord(record, failed);
-        return safe ? [safe] : [];
-      });
+  const xray = unique.flatMap((record) => {
+    const safe = learnerSafeRecord(record, failed);
+    return safe ? [safe] : [];
+  });
   const dialogue: { role: "assistant" | "user"; text: string }[] = [];
 
   for (const { message } of unique) {

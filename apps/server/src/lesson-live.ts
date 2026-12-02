@@ -1,10 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { once } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
-import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { serve } from "@hono/node-server";
 import {
   HIGH_PRESSURE_STUDENT_SYSTEM_PROMPT,
   STUBBORN_PERSONA,
@@ -14,78 +11,30 @@ import type {
   LessonPhase,
   ViewProjection,
 } from "../../../packages/core/src/index.js";
-import { createApp } from "./app.js";
 import { openDatabase } from "./database.js";
 import { deepSeek, deepSeekTeacher, loadDeepSeekKey, TEACHER_MAX_TOKENS } from "./deepseek.js";
+import { abortExperiment } from "./live-abort.js";
 import { LiveBudget } from "./live-budget.js";
 import {
-  type AbortInjection,
   assistants,
+  type Disconnect,
+  type DropKind,
   type ObservedRound,
   phaseTransitions,
   type ReconnectEvidence,
   reconnectEvidence,
+  type StreamSlot,
   type SuspensionEvidence,
   summarizeL1,
   suspensionEvidence,
 } from "./live-evidence.js";
+import { type Admission, diagnostic, sse, startLoopback } from "./live-http.js";
 import type { Turn } from "./runs.js";
 import { isTerminal, type PendingQuestion, SessionStore } from "./session-store.js";
 
 const MAX_ROUNDS = 14;
 const STUDENT_MAX_TOKENS = 1536;
 const OPENING = "我想学初中物理的浮力：物体沉浮由什么决定？我觉得重的东西会沉，轻的东西会浮。";
-const RESUME = { kind: "message", text: "请从刚才停下的地方接着说。" } as const;
-
-type FrameData = {
-  runId?: string;
-  messageId?: string;
-  text?: string;
-  role?: string;
-} & Partial<PendingQuestion>;
-type Admission = { status: number; runId?: string; startedAt: number };
-
-async function* sse(response: Response) {
-  if (!response.ok || !response.body) throw new Error(`SSE HTTP ${response.status}`);
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  const separator = /\r?\n\r?\n/;
-  let buffer = "";
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      for (;;) {
-        const match = separator.exec(buffer);
-        if (!match) break;
-        const lines = buffer.slice(0, match.index).split(/\r?\n/);
-        buffer = buffer.slice(match.index + match[0].length);
-        const event = lines
-          .find((line) => line.startsWith("event:"))
-          ?.slice(6)
-          .trim();
-        const data = lines
-          .filter((line) => line.startsWith("data:"))
-          .map((line) => line.slice(5).trimStart())
-          .join("\n");
-        const seq = Number(lines.find((line) => line.startsWith("id:"))?.slice(3));
-        if (event && data) yield { event, seq, data: JSON.parse(data) as FrameData };
-      }
-    }
-  } finally {
-    await reader.cancel().catch(() => undefined);
-  }
-}
-
-function diagnostic(error: unknown) {
-  return error instanceof Error
-    ? error.message
-    : typeof error === "string"
-      ? error
-      : "No error detail.";
-}
-
 function contains(value: unknown, secret: string): boolean {
   if (!secret) return false;
   if (typeof value === "string") return value.includes(secret);
@@ -125,31 +74,33 @@ async function main() {
     return stream;
   });
   runtime.onRunError = (runId, error) => providerErrors.set(runId, diagnostic(error));
-  const server = serve({
-    fetch: createApp(database, runtime).fetch,
-    hostname: "127.0.0.1",
-    port: 0,
-  });
-  await once(server, "listening");
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/sessions`;
-  let sessionId = "";
-  const request = (path: string, body?: object) =>
-    fetch(`${base}/${sessionId}${path}`, {
-      method: body ? "POST" : "GET",
-      headers: body ? { "content-type": "application/json" } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(path.startsWith("/stream") ? 90_000 : 15_000),
+  // Hold the first real tool executor at its boundary until the client drops the connection.
+  // The timeout only protects an abandoned/missed injection; the normal server has no gate.
+  let held: { id: string; release: () => void } | undefined;
+  let toolInjected = false;
+  runtime.onToolExecuting = async (id) => {
+    if (toolInjected) return;
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
     });
-  const admit = async (turn: Turn): Promise<Admission> => {
-    const startedAt = Date.now();
-    const response = await request("/turns", turn);
-    const { runId } = (await response.json()) as { runId?: string };
-    return { status: response.status, runId, startedAt };
+    const timeout = setTimeout(release, 4000);
+    held = { id, release };
+    try {
+      await gate;
+    } finally {
+      clearTimeout(timeout);
+      held = undefined;
+    }
   };
-  const readView = async () => {
-    const response = await request("/view");
-    if (!response.ok) throw new Error(`/view HTTP ${response.status}`);
-    return (await response.json()) as ViewProjection;
+  const server = await startLoopback(database, runtime);
+  let sessionId = "";
+  const request = (path: string, body?: object) => server.session(sessionId).request(path, body);
+  const admit = (turn: Turn) => server.session(sessionId).admit(turn);
+  const readPublic = async (path: "/view" | "/eval-transcript") => {
+    const response = await request(path);
+    if (!response.ok) throw new Error(`${path} HTTP ${response.status}`);
+    return await response.json();
   };
   async function student(view: ViewProjection, pending?: PendingQuestion): Promise<Turn> {
     const charge = budget.request("student", STUDENT_MAX_TOKENS);
@@ -195,16 +146,18 @@ async function main() {
 
   const rounds: ObservedRound[] = [];
   const suspensions: SuspensionEvidence[] = [];
+  const commitments = new Map<string, Uint8Array>();
+  const preAnswerStream: unknown[] = [];
+  const preAnswerViews: ViewProjection[] = [];
+  const preAnswerTranscripts: unknown[] = [];
+  const reconnect: ReconnectEvidence[] = [];
   let cursor = 0;
-  let reconnect: ReconnectEvidence | undefined;
-  let abort: AbortInjection | undefined;
-  let nextAfterAbort: Admission | undefined;
   let transferAnswered = false;
   let phase: LessonPhase = "probe";
   let stop = "round_limit";
   let failure: string | undefined;
 
-  async function consume(admission: Admission, transferAnswer: boolean) {
+  async function consume(admission: Admission) {
     if (admission.status !== 202 || !admission.runId)
       throw new Error(`/turns HTTP ${admission.status}`);
     const round: ObservedRound = {
@@ -213,15 +166,22 @@ async function main() {
       phaseBefore: phase,
     };
     rounds.push(round);
-    const slots = new Map<string, { text: string; durable: boolean }>();
-    let interrupted: { afterSeq: number; waitMs: number; id: string; text: string } | undefined;
+    const slots = new Map<string, StreamSlot>();
+    const drops = new Map<DropKind, Disconnect[]>();
+    const singleDone = reconnect.some(({ kind, status }) => kind === "text" && status === "pass");
+    const repeatedDone = reconnect.some(
+      ({ kind, status }) => kind === "repeated" && status === "pass",
+    );
     let replayIdsIncrease = true;
-    let pending: PendingQuestion | undefined;
+    let pending: (PendingQuestion & { seq: number }) | undefined;
+    let lastDroppedText: { id: string; text: string } | undefined;
     for (;;) {
-      let drop = false;
-      for await (const { event, seq, data } of sse(await request(`/stream?afterSeq=${cursor}`))) {
+      let detached: { kind: DropKind; drop: Disconnect } | undefined;
+      for await (const frame of sse(await request(`/stream?afterSeq=${cursor}`))) {
+        const { event, seq, data } = frame;
+        preAnswerStream.push(data);
         if (Number.isSafeInteger(seq)) {
-          if (interrupted && seq <= cursor) replayIdsIncrease = false;
+          if (seq <= cursor) replayIdsIncrease = false;
           cursor = seq;
         }
         if (data.runId !== round.runId) continue;
@@ -231,57 +191,79 @@ async function main() {
           typeof text === "string" &&
           (event === "assistant_snapshot" || data.role === "assistant")
         ) {
-          slots.set(messageId, { text, durable: event === "message" });
-          if (text) round.ttftMs ??= Date.now() - admission.startedAt;
-          if (event === "assistant_snapshot" && text && !transferAnswer) {
-            if (!reconnect && !interrupted) {
-              interrupted = { afterSeq: cursor, waitMs: 0, id: messageId, text };
-              drop = true;
+          slots.set(messageId, {
+            text,
+            durable: event === "message",
+            toolPrompts: data.toolPrompts,
+          });
+          if (text) round.ttftMs ??= Math.round(performance.now() - admission.startedAt);
+          if (
+            event === "assistant_snapshot" &&
+            text &&
+            (lastDroppedText?.id !== messageId || lastDroppedText.text !== text)
+          ) {
+            const kind = !singleDone ? "text" : !repeatedDone ? "repeated" : undefined;
+            if (kind && (drops.get(kind)?.length ?? 0) < (kind === "text" ? 1 : 3)) {
+              lastDroppedText = { id: messageId, text };
+              detached = { kind, drop: { afterSeq: cursor, waitMs: 0, snapshot: lastDroppedText } };
               break;
-            }
-            if (reconnect && !abort && round.number < MAX_ROUNDS) {
-              const response = await request("/abort", {});
-              abort = { round: round.number, abortHttpStatus: response.status };
-              await response.body?.cancel();
-              if (response.status === 202) {
-                nextAfterAbort = await admit(RESUME);
-                abort.immediateNextHttpStatus = nextAfterAbort.status;
-              }
             }
           }
         }
+        if (
+          event === "tool_running" &&
+          toolCallId &&
+          toolName &&
+          !toolInjected &&
+          held?.id === toolCallId
+        ) {
+          detached = {
+            kind: "tool",
+            drop: { afterSeq: cursor, waitMs: 0, tool: { toolCallId, toolName } },
+          };
+          break;
+        }
         if (isTerminal(event)) round.terminal = event;
-        if (event === "awaiting_input" && toolName && toolCallId)
-          pending = { toolName, toolCallId };
+        if (
+          event === "awaiting_input" &&
+          (toolName === "ask_check" || toolName === "pose_problem") &&
+          toolCallId
+        ) {
+          pending = { toolName, toolCallId, seq };
+        }
       }
-      if (!drop) break;
-      const started = Date.now();
+      if (!detached) break;
+      const { kind, drop } = detached;
+      if (kind === "tool") {
+        // for-await closed the response body above; only count a drop while the same call is held.
+        if (held?.id !== drop.tool?.toolCallId) continue;
+        toolInjected = true;
+        held?.release();
+      }
+      const started = performance.now();
       await delay(300);
-      if (interrupted) interrupted.waitMs = Date.now() - started;
+      drop.waitMs = Math.round(performance.now() - started);
+      const recorded = drops.get(kind) ?? [];
+      recorded.push(drop);
+      drops.set(kind, recorded);
     }
     if (!round.terminal)
       throw new Error(`SSE closed without a terminal event on round ${round.number}.`);
-    if (interrupted)
-      reconnect = reconnectEvidence(
-        database,
-        sessionId,
-        round,
-        interrupted,
-        slots,
-        replayIdsIncrease,
+    for (const [kind, recorded] of drops) {
+      reconnect.push(
+        reconnectEvidence(database, sessionId, round, kind, recorded, slots, replayIdsIncrease),
       );
+    }
     round.phaseTransitions = phaseTransitions(database, sessionId, round.runId);
     phase = round.phaseAfter = round.phaseTransitions.at(-1) ?? phase;
     return { round, pending };
   }
 
   try {
-    const created = await fetch(base, { method: "POST", signal: AbortSignal.timeout(15_000) });
-    if (created.status !== 201) throw new Error(`Create session HTTP ${created.status}`);
-    ({ sessionId } = (await created.json()) as { sessionId: string });
+    sessionId = await server.create();
     let admission = await admit({ kind: "message", text: OPENING });
     while (rounds.length < MAX_ROUNDS) {
-      const { round, pending } = await consume(admission, transferAnswered);
+      const { round, pending } = await consume(admission);
       if (budget.stopped || round.terminal === "run_error") {
         stop = budget.stopped ? "budget" : "teacher_run_error";
         break;
@@ -290,46 +272,60 @@ async function main() {
         stop = "transfer_answered";
         break;
       }
-      if (nextAfterAbort && abort) {
-        admission = nextAfterAbort.status === 409 ? await admit(RESUME) : nextAfterAbort;
-        abort.settledNextHttpStatus = admission.status;
-        abort.nextRunId = admission.runId;
-        nextAfterAbort = undefined;
-        continue;
-      }
-
-      const view = await readView();
-      const before = store.session(sessionId);
-      const key = pending && before?.lesson.suspended?.committedKey;
-      const check = pending
-        ? suspensionEvidence(
-            database,
-            sessionId,
-            round,
-            pending,
-            !!key && !!before?.committedKey && before.pendingToolCallId === pending.toolCallId,
-            !!key && contains(view, key),
-          )
-        : undefined;
-      if (check) suspensions.push(check);
-      if (check?.preAnswerViewContainsKey) {
-        stop = "pre_answer_key_visible";
-        break;
+      const view = (await readPublic("/view")) as ViewProjection;
+      preAnswerViews.push(view);
+      if (pending) {
+        const before = store.session(sessionId);
+        const committed = store.commitment(sessionId, pending.toolCallId);
+        const key = before?.lesson.suspended?.committedKey;
+        preAnswerTranscripts.push(await readPublic("/eval-transcript"));
+        const validCommitment =
+          !!committed &&
+          !!key &&
+          committed.runId === round.runId &&
+          committed.seq === pending.seq &&
+          before?.pendingToolCallId === pending.toolCallId &&
+          Buffer.from(committed.bytes).equals(Buffer.from(key));
+        const exposed = key
+          ? Object.entries({
+              stream: preAnswerStream,
+              view: preAnswerViews,
+              evalTranscript: preAnswerTranscripts,
+            })
+              .filter(([, payload]) => contains(payload, key))
+              .map(([surface]) => surface)
+          : [];
+        const check = suspensionEvidence(
+          database,
+          sessionId,
+          round,
+          pending,
+          validCommitment,
+          pending.seq,
+          exposed,
+        );
+        suspensions.push(check);
+        if (committed) commitments.set(pending.toolCallId, committed.bytes);
+        if (exposed.length || !validCommitment) {
+          stop = exposed.length ? "pre_answer_key_visible" : "missing_question_commitment";
+          break;
+        }
       }
       if (rounds.length >= MAX_ROUNDS) break;
       const turn = await student(view, pending);
       admission = await admit(turn);
-      if (check && key && admission.status === 202) {
-        const after = store.session(sessionId);
-        const answer = after?.lesson.suspended?.answer;
-        if (turn.kind === "tool_answer" && answer === turn.answer) {
-          const saved = after?.lesson.suspended?.committedKey;
+      if (pending && admission.status === 202) {
+        const check = suspensions.at(-1);
+        const after = store.commitment(sessionId, pending.toolCallId);
+        const before = commitments.get(pending.toolCallId);
+        const answerSaved = database
+          .prepare(`SELECT 1 FROM messages WHERE session_id=? AND run_id=? AND role='toolResult'
+          AND json_extract(native_json,'$.toolCallId')=?`)
+          .get(sessionId, admission.runId ?? null, pending.toolCallId);
+        if (check)
           check.committedKeyBytesUnchanged =
-            typeof saved === "string" &&
-            Buffer.from(key).equals(Buffer.from(saved)) &&
-            before?.committedKey === after?.committedKey;
-        }
-        transferAnswered = pending?.toolName === "pose_problem" && view.phase === "practice";
+            !!answerSaved && !!before && !!after && Buffer.from(before).equals(after.bytes);
+        transferAnswered = pending.toolName === "pose_problem" && view.phase === "practice";
       }
     }
   } catch (error) {
@@ -338,6 +334,13 @@ async function main() {
   }
   try {
     if (sessionId) {
+      for (const check of suspensions) {
+        if (!check.committedKeyBytesUnchanged) continue;
+        const before = commitments.get(check.toolCallId);
+        const after = store.commitment(sessionId, check.toolCallId);
+        check.committedKeyBytesUnchanged =
+          !!before && !!after && Buffer.from(before).equals(after.bytes);
+      }
       const row = store.session(sessionId);
       const keys = new Set<string>([apiKey]);
       if (row?.committedKey) keys.add(row.committedKey);
@@ -363,6 +366,12 @@ async function main() {
         .map(({ id, role, text }) => `## #${id} ${role}\n\n${text}\n`)
         .join("\n");
       const safeTranscript = redact(transcript);
+      const abort = await abortExperiment(
+        resolve("eval/out/live-db", `${timestamp}-abort.sqlite`),
+        runtime,
+        () => budget.stopped,
+        (error) => redact(diagnostic(error)),
+      );
       const { DEEPSEEK_API_KEY: _key, ...traceEnv } = process.env;
       const trace = spawnSync(
         process.execPath,
@@ -389,8 +398,15 @@ async function main() {
           ),
           failure: failure ? redact(failure) : null,
           transcriptRedacted: transcript !== safeTranscript,
-          ...summarizeL1(database, sessionId, rounds, reconnect, abort, suspensions),
+          ...summarizeL1(
+            database,
+            sessionId,
+            reconnect,
+            { ...abort, samples: undefined, rawSamplesFile: "abort.json" },
+            suspensions,
+          ),
         }),
+        "abort.json": json(abort),
         "cost.json": json(budget.report()),
       };
       for (const [file, text] of Object.entries(artifacts)) {
@@ -411,9 +427,8 @@ async function main() {
     if (stop !== "transfer_answered" || rounds.at(-1)?.terminal === "run_error")
       process.exitCode = 1;
   } finally {
-    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-    if ("closeAllConnections" in server) server.closeAllConnections();
-    await closed;
+    held?.release();
+    await server.close();
     database.close();
   }
 }

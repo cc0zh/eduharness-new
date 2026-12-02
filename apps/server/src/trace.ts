@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { cacheEvidence, modelRequests } from "./cache-evidence.ts";
 
 function trace(filename: string, sessionId: string) {
   const database = new DatabaseSync(filename, { readOnly: true });
@@ -28,16 +29,7 @@ function trace(filename: string, sessionId: string) {
       FROM run_telemetry WHERE session_id = ? AND seq IS NOT NULL`)
       .all(sessionId)
       .map((row) => ({ kind: "run_event", ...row }));
-    const requests = database
-      .prepare(`SELECT seq, request_id AS requestId, session_id AS sessionId,
-      run_id AS runId, round, provider, model, api, started_at AS startedAt, ended_at AS endedAt,
-      outcome, http_status AS httpStatus, provider_request_id AS providerRequestId,
-      stop_reason AS stopReason, retry_index AS retryIndex, system_prefix_hash AS systemPrefixHash,
-      tools_hash AS toolsHash, request_hash AS requestHash, input_tokens AS inputTokens,
-      output_tokens AS outputTokens, cache_read_tokens AS cacheReadTokens,
-      cache_write_tokens AS cacheWriteTokens, usage_source AS usageSource
-      FROM model_requests WHERE session_id = ?`)
-      .all(sessionId);
+    const requests = modelRequests(database, sessionId);
     const timeline = [
       ...messages,
       ...events,
@@ -49,44 +41,16 @@ function trace(filename: string, sessionId: string) {
     for (const row of timeline)
       console.log(JSON.stringify(row, (_key, value) => value ?? "unknown"));
 
-    const first = requests[0];
+    const cache = cacheEvidence(requests);
     const prefixes =
-      requests.length === 0 || requests.some((row) => !row.systemPrefixHash || !row.toolsHash)
-        ? "unknown"
-        : requests.every(
-              (row) =>
-                row.systemPrefixHash === first.systemPrefixHash &&
-                row.toolsHash === first.toolsHash,
-            )
-          ? "PASS"
-          : "FAIL";
+      cache.prefixUnchanged === null ? "unknown" : cache.prefixUnchanged ? "PASS" : "FAIL";
     console.log(`L1 static_prefix: ${prefixes}`);
 
-    const eligible = requests.filter((row) => Number(row.round) >= 2);
-    if (
-      eligible.some(
-        (row) =>
-          row.usageSource === "missing" ||
-          row.inputTokens === null ||
-          row.cacheReadTokens === null ||
-          row.cacheWriteTokens === null ||
-          row.outputTokens === null,
-      )
-    ) {
-      console.log("L1 rt_cache_hit_rate: incomplete");
-    } else {
-      let reads = 0;
-      let input = 0;
-      for (const row of eligible) {
-        reads += Number(row.cacheReadTokens);
-        input +=
-          Number(row.inputTokens) + Number(row.cacheReadTokens) + Number(row.cacheWriteTokens);
-      }
-      const rate = input ? reads / input : undefined;
-      console.log(
-        `L1 rt_cache_hit_rate: ${rate === undefined ? "unknown" : `${(rate * 100).toFixed(2)}% ${rate >= 0.8 ? "PASS" : "FAIL"}`}`,
-      );
-    }
+    const rate = cache.rt_cache_hit_rate;
+    console.log(
+      `L1 rt_cache_hit_rate: ${typeof rate === "number" ? `${(rate * 100).toFixed(2)}% ${cache.status.toUpperCase()}` : rate}`,
+    );
+    console.log(`L1 cache_evidence: ${JSON.stringify(cache)}`);
   } finally {
     database.close();
   }

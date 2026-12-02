@@ -82,6 +82,7 @@ export function createApp(database: DatabaseSync, runtime?: ServerRuntime) {
           });
           let cursor = afterSeq;
           let lastSnapshot: string | undefined;
+          let lastTool: string | undefined;
           while (!stream.aborted) {
             const seen = revision;
             const events = store.replay(id, cursor);
@@ -113,6 +114,16 @@ export function createApp(database: DatabaseSync, runtime?: ServerRuntime) {
                 await stream.writeSSE({ event: "assistant_snapshot", data });
                 lastSnapshot = data;
               }
+            }
+            const runningTool = runs.runningTool(id);
+            if (
+              runningTool &&
+              runningTool.runId === target &&
+              runningTool.toolCallId !== lastTool
+            ) {
+              // Volatile execution notice, not the later durable tool_start replay.
+              await stream.writeSSE({ event: "tool_running", data: JSON.stringify(runningTool) });
+              lastTool = runningTool.toolCallId;
             }
             if (revision !== seen || stream.aborted) continue;
             await new Promise<void>((resolve) => {

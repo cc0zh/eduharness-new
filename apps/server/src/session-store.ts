@@ -15,6 +15,7 @@ export type PendingQuestion = { toolCallId: string; toolName: "ask_check" | "pos
 
 export type RunEvent =
   | { type: "run_start" | "run_end" | "run_aborted" }
+  | { type: "run_abort_requested"; injected: boolean }
   | { type: "run_error"; reason?: "interrupted_by_restart" }
   | ({ type: "awaiting_input" } & PendingQuestion)
   | { type: "tool_start"; toolCallId: string; toolName: string }
@@ -163,6 +164,20 @@ export class SessionStore {
       .prepare(`INSERT INTO run_telemetry
       (telemetry_id, session_id, run_id, seq, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
       .run(randomUUID(), sessionId, runId, seq, JSON.stringify(payload), Date.now());
+  }
+
+  insertCommitment(sessionId: string, toolCallId: string, runId: string, seq: number, key: string) {
+    this.database
+      .prepare(`INSERT INTO question_commitments
+      (session_id, tool_call_id, run_id, awaiting_seq, committed_key) VALUES (?, ?, ?, ?, ?)`)
+      .run(sessionId, toolCallId, runId, seq, Buffer.from(key, "utf8"));
+  }
+
+  commitment(sessionId: string, toolCallId: string) {
+    return this.database
+      .prepare(`SELECT run_id AS runId, awaiting_seq AS seq, committed_key AS bytes
+      FROM question_commitments WHERE session_id = ? AND tool_call_id = ?`)
+      .get(sessionId, toolCallId) as { runId: string; seq: number; bytes: Uint8Array } | undefined;
   }
 
   latestRun(sessionId: string) {
