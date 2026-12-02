@@ -18,9 +18,9 @@ import type {
   ToolCall,
   Usage,
 } from "@earendil-works/pi-ai";
-import { StringEnum } from "@earendil-works/pi-ai";
 import type { OPENAI_COMPLETIONS_REASONING_FIELDS } from "@earendil-works/pi-ai/api/openai-completions-reasoning";
 import type { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
+import { StringEnum } from "@earendil-works/pi-ai/utils/string-enum";
 import { expectTypeOf, test } from "vitest";
 import type { NativeMessage, UsageRecord } from "../types.js";
 
