@@ -88,6 +88,11 @@ BEFORE UPDATE ON question_commitments BEGIN
   SELECT RAISE(ABORT, 'question commitment is immutable');
 END;
 
+CREATE TRIGGER IF NOT EXISTS question_commitments_no_delete
+BEFORE DELETE ON question_commitments BEGIN
+  SELECT RAISE(ABORT, 'question commitment is immutable');
+END;
+
 CREATE TRIGGER IF NOT EXISTS question_commitments_no_replace
 BEFORE INSERT ON question_commitments WHEN EXISTS (
   SELECT 1 FROM question_commitments

@@ -21,6 +21,7 @@ export type ObservedRound = {
   phaseBefore: LessonPhase;
   phaseAfter?: LessonPhase;
   phaseTransitions?: LessonPhase[];
+  transferPosted?: boolean;
   terminal?: Terminal;
   ttftMs?: number;
 };
@@ -60,25 +61,37 @@ export function assistants(db: DatabaseSync, sessionId: string, runId?: string) 
     }));
 }
 
-export function phaseTransitions(db: DatabaseSync, sessionId: string, runId: string) {
-  const applied = new Set(
-    db
-      .prepare(`SELECT json_extract(payload_json, '$.toolCallId') AS id
+export function observeProgress(db: DatabaseSync, sessionId: string, round: ObservedRound) {
+  const applied = db
+    .prepare(`SELECT json_extract(payload_json, '$.toolCallId') AS id,
+      json_extract(payload_json, '$.toolName') AS name
     FROM run_telemetry WHERE session_id = ? AND run_id = ?
       AND json_extract(payload_json, '$.type') = 'tool_end'
-      AND json_extract(payload_json, '$.toolName') = 'transition_phase'
-      AND json_extract(payload_json, '$.isError') = 0`)
-      .all(sessionId, runId)
-      .map(({ id }) => id),
-  );
-  return assistants(db, sessionId, runId).flatMap(({ message }) => {
-    if (message.stopReason === "aborted" || message.stopReason === "error") return [];
-    return message.content.flatMap((block) =>
-      block.type === "toolCall" && applied.has(block.id)
-        ? [block.arguments.phase as LessonPhase]
-        : [],
-    );
-  });
+      AND json_extract(payload_json, '$.toolName') IN ('transition_phase', 'pose_problem')
+      AND json_extract(payload_json, '$.isError') = 0 ORDER BY seq`)
+    .all(sessionId, round.runId);
+  const calls = new Map<string, Extract<Assistant["content"][number], { type: "toolCall" }>>();
+  for (const { message } of assistants(db, sessionId, round.runId)) {
+    if (message.stopReason === "aborted" || message.stopReason === "error") continue;
+    for (const block of message.content) {
+      if (block.type === "toolCall") calls.set(block.id, block);
+    }
+  }
+  let phaseAfter = round.phaseBefore;
+  let hasTransfer = false;
+  const phaseTransitions: LessonPhase[] = [];
+  for (const { id, name } of applied) {
+    const block = calls.get(String(id));
+    if (!block) continue;
+    if (name === "pose_problem" && visibleToolText(block)?.trim()) hasTransfer = true;
+    if (name === "transition_phase" && block.arguments.phase !== phaseAfter) {
+      phaseAfter = block.arguments.phase as LessonPhase;
+      phaseTransitions.push(phaseAfter);
+    }
+  }
+  // A normal learner reply observes the whole round and its settled phase, not
+  // the ordering of individual tool calls. Earlier rounds cannot supply this problem.
+  return { phaseAfter, phaseTransitions, transferPosted: phaseAfter === "practice" && hasTransfer };
 }
 
 export function suspensionEvidence(

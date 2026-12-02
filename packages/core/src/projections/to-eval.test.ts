@@ -1,11 +1,17 @@
 import { describe, expect, it } from "vitest";
 import type { RubricAnswer } from "../index.js";
-import { projectEvalTranscript, rubricItems, validateRubricAnswers } from "../index.js";
-import type { NativeMessage, PersistedMessage } from "../types.js";
+import {
+  projectEvalTranscript,
+  projectView,
+  rubricItems,
+  toLlmMessages,
+  validateRubricAnswers,
+} from "../index.js";
+import type { NativeMessage, PersistedMessage, SessionRecord } from "../types.js";
 
 const assistant = (
   content: Extract<NativeMessage, { role: "assistant" }>["content"],
-): NativeMessage => ({
+): Extract<NativeMessage, { role: "assistant" }> => ({
   role: "assistant",
   timestamp: 2,
   content,
@@ -43,6 +49,51 @@ function allNo(): Record<string, RubricAnswer> {
 }
 
 describe("projectEvalTranscript", () => {
+  it("adds the C sample suffix only at normal teacher handoffs, without changing native input", () => {
+    const suffix = "\n这是你的推理，下一步由你来判断。";
+    const records = [
+      record(1, "opening", { role: "user", timestamp: 1, content: "Opening" }),
+      record(2, "tool-step", assistant([{ type: "text", text: "Before the tool" }])),
+      record(3, "handoff", {
+        ...assistant([{ type: "text", text: "Your turn" }]),
+        stopReason: "stop",
+      }),
+      record(4, "response", { role: "user", timestamp: 4, content: "Response" }),
+      record(5, "interrupted", {
+        ...assistant([{ type: "text", text: "Partial" }]),
+        stopReason: "aborted",
+      }),
+    ];
+    const session: SessionRecord = {
+      sessionId: "s",
+      createdAt: 1,
+      updatedAt: 5,
+      phase: "probe",
+      status: "active",
+      committedKey: null,
+    };
+    const native = records.map(({ message }) => message);
+    const llmBefore = JSON.stringify(toLlmMessages(native));
+    const b = projectView(session, records, "B");
+    const c = projectView(session, records, "C");
+    const teacher = "Before the tool\nYour turn";
+    expect(c.dialogue).toEqual([
+      { role: "user", text: "Opening" },
+      { role: "assistant", text: teacher + suffix },
+      { role: "user", text: "Response" },
+      { role: "assistant", text: "Partial" },
+    ]);
+    expect(c.xray).toEqual(b.xray);
+    expect(projectView(session, records).dialogue).toEqual(b.dialogue);
+    expect(projectEvalTranscript(records, "C")).toEqual(
+      projectEvalTranscript(records, "B").map((turn) =>
+        turn.text === teacher ? { ...turn, text: turn.text + suffix } : turn,
+      ),
+    );
+    expect(JSON.stringify(toLlmMessages(native))).toBe(llmBefore);
+    expect(llmBefore).not.toContain(suffix.trim());
+  });
+
   it("builds numbered alternating learner-first turns usable by the rubric validator", () => {
     const records: PersistedMessage[] = [
       record(3, "learner-answer", {

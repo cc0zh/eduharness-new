@@ -55,9 +55,13 @@ export function createRunAgent(
   let lesson = { ...initialLesson, turnsInPhase: (initialLesson.turnsInPhase ?? 0) + 1 };
   let pending: PendingQuestion | undefined;
   let injectedTail: UserMessage | undefined;
+  // An admitted learner message is already durable when Runs creates the agent.
+  // Count only native user rows, never provider continuations or the request-only tail.
+  const studentTurn = teacher.suspensionEnabled
+    ? 0
+    : history.filter((message) => message.role === "user").length;
 
   function suspend(name: PendingQuestion["toolName"], id: string, args: unknown) {
-    if (!teacher.suspensionEnabled) return result("Question posted.");
     if (alreadyCommitted?.(id)) throw new Error("Question toolCallId was already committed.");
     const event = { ...(args as object), type: name } as Extract<CheckEvent, { type: typeof name }>;
     const next = applyCheckTransition(lesson, event);
@@ -81,7 +85,12 @@ export function createRunAgent(
       const plan = args as PlanGraph;
       const issues = validatePlan(plan);
       if (issues.length) throw new Error(issues.join(" "));
-      lesson = { ...lesson, plan };
+      lesson = {
+        ...lesson,
+        plan,
+        ...(lesson.taughtNodes ? { taughtNodes: [] } : {}),
+        ...(lesson.postedTeachChecks ? { postedTeachChecks: [] } : {}),
+      };
       return result("Plan recorded.");
     },
     // The public board text is the durable native tool call's text argument.
@@ -100,7 +109,19 @@ export function createRunAgent(
       ) {
         proposed = applyCheckTransition(lesson, { type: "judge", correct: checkPassed });
       }
-      const transition = transitionPhase(proposed, phase);
+      if (!teacher.suspensionEnabled && lesson.phase === "teach" && phase === "practice") {
+        proposed = {
+          ...lesson,
+          taughtNodes: (lesson.postedTeachChecks ?? [])
+            .filter((check) => check.studentTurn < studentTurn)
+            .map((check) => check.nodeId),
+        };
+      }
+      const transition = transitionPhase(
+        proposed,
+        phase,
+        teacher.suspensionEnabled ? "passed-check" : "taught-node",
+      );
       if (transition.issues.length) throw new Error(transition.issues.join(" "));
       lesson = {
         ...transition.state,
@@ -108,8 +129,21 @@ export function createRunAgent(
       };
       return result(`Phase: ${phase}.`);
     },
-    ask_check: (id, args) => suspend("ask_check", id, args),
-    pose_problem: (id, args) => suspend("pose_problem", id, args),
+    ask_check: (id, args) => {
+      if (teacher.suspensionEnabled) return suspend("ask_check", id, args);
+      const { nodeId, stem } = args as { nodeId: string; stem: string };
+      const posted = lesson.postedTeachChecks ?? [];
+      if (
+        lesson.phase === "teach" &&
+        stem.trim() &&
+        lesson.plan?.nodes.some((node) => node.core && node.nodeId === nodeId) &&
+        !posted.some((check) => check.nodeId === nodeId)
+      )
+        lesson = { ...lesson, postedTeachChecks: [...posted, { nodeId, studentTurn }] };
+      return result("Question posted.");
+    },
+    pose_problem: (id, args) =>
+      teacher.suspensionEnabled ? suspend("pose_problem", id, args) : result("Question posted."),
   };
   const tools: AgentTool[] = teacher.tools.map((tool) => ({
     ...tool,

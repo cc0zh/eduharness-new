@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  type LessonArm,
   type LessonState,
   type NativeMessage,
   type PersistedMessage,
@@ -9,7 +10,7 @@ import {
 } from "../../../packages/core/src/index.js";
 import { transaction } from "./database.js";
 
-export type Arm = "S" | "B" | "C";
+export type Arm = LessonArm;
 export type Terminal = "run_end" | "run_aborted" | "run_error" | "awaiting_input";
 export type PendingQuestion = { toolCallId: string; toolName: "ask_check" | "pose_problem" };
 

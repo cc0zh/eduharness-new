@@ -16,6 +16,10 @@ export interface LessonState {
   readonly turnsInPhase?: number;
   readonly plan?: PlanGraph;
   readonly completedChecks: readonly string[];
+  /** In B/C, a posted check is eligible once a later learner message is admitted. */
+  readonly postedTeachChecks?: readonly { readonly nodeId: string; readonly studentTurn: number }[];
+  /** Coverage confirmed on entry to practice, not mastery. */
+  readonly taughtNodes?: readonly string[];
   readonly suspended?: {
     readonly kind: "ask_check" | "pose_problem";
     readonly nodeId?: string;

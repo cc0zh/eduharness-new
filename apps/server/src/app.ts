@@ -39,12 +39,13 @@ export function createApp(database: DatabaseSync, runtime?: ServerRuntime) {
       const id = context.req.param("id");
       const session = store.session(id);
       if (!session) return context.json({ error: "session_not_found" }, 404);
-      return context.json(projectView(session, store.messages(id)));
+      return context.json(projectView(session, store.messages(id), session.arm));
     })
     .get("/api/sessions/:id/eval-transcript", (context) => {
       const id = context.req.param("id");
-      if (!store.session(id)) return context.json({ error: "session_not_found" }, 404);
-      return context.json(projectEvalTranscript(store.messages(id)));
+      const session = store.session(id);
+      if (!session) return context.json({ error: "session_not_found" }, 404);
+      return context.json(projectEvalTranscript(store.messages(id), session.arm));
     })
     .get("/api/sessions/:id/stream", (context) => {
       const id = context.req.param("id");

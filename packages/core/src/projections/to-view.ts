@@ -2,11 +2,13 @@ import { failedToolCalls, getToolVisibility, visibleToolText } from "../tools.js
 import type {
   ContentBlock,
   JsonValue,
+  LessonArm,
   LessonPhase,
   NativeMessage,
   PersistedMessage,
   SessionRecord,
 } from "../types.js";
+import { handoffSuffix } from "./handoff-sample.js";
 
 type PublicMedia =
   | { type: "text"; text: string }
@@ -138,6 +140,7 @@ function learnerSafeRecord(
 export function projectView(
   session: SessionRecord,
   records: readonly PersistedMessage[],
+  sampleArm: LessonArm = "S",
 ): ViewProjection {
   const unique = uniqueRecords(records, session.sessionId);
   const failed = failedToolCalls(unique);
@@ -162,7 +165,13 @@ export function projectView(
           : visibleToolText(block, failed);
       if (text) parts.push(text);
     }
-    if (parts.length > 0) dialogue.push({ role: "assistant", text: parts.join("\n") });
+    const suffix = handoffSuffix(sampleArm, message);
+    const text = parts.join("\n");
+    if (!text && suffix) {
+      const previous = dialogue.at(-1);
+      if (previous?.role === "assistant" && previous.text) previous.text += suffix;
+    }
+    if (parts.length > 0) dialogue.push({ role: "assistant", text: text + (text ? suffix : "") });
   }
 
   const strict: { role: "assistant" | "user"; text: string }[] = [];

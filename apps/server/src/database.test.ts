@@ -13,6 +13,24 @@ afterEach(() => {
 });
 
 describe("SQLite Day 0 schema", () => {
+  it("preserves commitment bytes when a direct or cascading delete is attempted", () => {
+    const database = openDatabase(":memory:");
+    try {
+      database.exec(`INSERT INTO sessions (session_id, created_at, updated_at, phase, status)
+        VALUES ('session', 1, 1, 'teach', 'active');
+        INSERT INTO question_commitments VALUES ('session', 'question', 'run', 1, x'00FF');`);
+      expect(() => database.exec("DELETE FROM question_commitments")).toThrow("immutable");
+      expect(() => database.exec("DELETE FROM sessions WHERE session_id = 'session'")).toThrow(
+        "immutable",
+      );
+      expect(
+        database.prepare("SELECT hex(committed_key) AS bytes FROM question_commitments").get(),
+      ).toEqual({ bytes: "00FF" });
+    } finally {
+      database.close();
+    }
+  });
+
   it("creates the schema, round-trips messages by seq, and rolls back a transaction", () => {
     const directory = mkdtempSync(join(tmpdir(), "eduharness-sqlite-"));
     directories.push(directory);
