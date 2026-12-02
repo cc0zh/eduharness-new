@@ -6,10 +6,10 @@
     "strict": true,
     "composite": true,
     "skipLibCheck": true,
-    "rootDir": "src",
+    "rootDir": "../..",
     "types": ["node", "vitest/globals"],
     "outDir": "dist"
   },
-  "references": [{ "path": "../../packages/core" }],
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "../../packages/core/src/**/*.ts"],
+  "exclude": ["../../packages/core/src/**/*.test.ts"]
 }
