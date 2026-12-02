@@ -2,10 +2,12 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
 
 jobs:
-  checks:
+  ci:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,7 +19,26 @@ jobs:
           node-version: 24.20.0
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec biome check apps packages eval
+      - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
+
+  diff-policy-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.20.0
+      - run: git fetch origin main
+      - run: node --test scripts/diff-policy-audit.selftest.mjs scripts/diff-policy-audit.cli.test.mjs
+      - run: |
+          if git cat-file -e origin/main:scripts/diff-policy-audit.mjs; then
+            git show origin/main:scripts/diff-policy-audit.mjs > "$RUNNER_TEMP/diff-policy-audit-base.mjs"
+            node "$RUNNER_TEMP/diff-policy-audit-base.mjs" origin/main...HEAD
+          else
+            node scripts/diff-policy-audit.mjs origin/main...HEAD
+          fi
