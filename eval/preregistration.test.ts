@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { rubricItems } from "../packages/core/src/rubric/items.js";
 import { preregistration } from "./preregistration.js";
 import { exactMcNemar } from "./scripts/statistics.js";
 
@@ -10,9 +11,12 @@ const markdown = readFileSync(
 ).replaceAll("\r\n", "\n");
 const success = readFileSync(new URL("../docs/success.md", import.meta.url), "utf8");
 const revisionHeading = `## v${preregistration.version} 修订记录（${preregistration.revisedAt}）`;
-const revisionStart = markdown.indexOf(`\n${revisionHeading}`);
+const legacyStart = markdown.indexOf("\n## v1.1 修订记录（2026-12-02T13:41:23+08:00）") + 1;
+const revisionStart = markdown.indexOf(`\n${revisionHeading}`) + 1;
 const contractStart = markdown.indexOf(`\n## v${preregistration.version} 机器契约`);
-const revision = markdown.slice(revisionStart, contractStart);
+const legacyRevision = markdown.slice(legacyStart, revisionStart);
+const activeRevision = markdown.slice(revisionStart, contractStart);
+const revision = markdown.slice(legacyStart, contractStart);
 const percent = (value: number) => `${value * 100}%`;
 
 describe("preregistration source", () => {
@@ -25,7 +29,8 @@ describe("preregistration source", () => {
     expect(beginIndex).toBe(markdown.lastIndexOf(begin));
     expect(endIndex).toBe(markdown.lastIndexOf(end));
     expect(endIndex).toBeGreaterThan(beginIndex + begin.length);
-    expect(revisionStart).toBeGreaterThan(endIndex);
+    expect(legacyStart).toBeGreaterThan(endIndex);
+    expect(revisionStart).toBeGreaterThan(legacyStart);
     expect(contractStart).toBeGreaterThan(revisionStart);
     // UTF-8, LF-normalized above: exclude both marker lines but keep the last LF of v1.
     const v1 = markdown.slice(beginIndex + begin.length, endIndex + 1);
@@ -35,33 +40,46 @@ describe("preregistration source", () => {
     );
   });
 
+  it("preserves both v1.1 revision entries exactly before the v1.2 amendment", () => {
+    // From the v1.1 revision heading up to (but not including) its machine-contract heading
+    // at 8eb90e4, including the review supplement and trailing LFs.
+    expect(createHash("sha256").update(legacyRevision, "utf8").digest("hex")).toBe(
+      "f1dd60b6dc15e9c9b34abaa51b89c39790b10bbe87a136470d977b015a9cfbad",
+    );
+  });
+
   it("keeps the human-readable protocol block identical to the machine-readable contract", () => {
-    const match = markdown.match(/```json preregistration-data-v1\.1\n([\s\S]*?)\n```/);
-    expect(match, "docs/preregistration.md needs its locked v1.1 JSON block").not.toBeNull();
-    if (!match) throw new Error("missing v1.1 preregistration JSON block");
+    expect(preregistration.version).toBe("1.2");
+    const match = markdown.match(/```json preregistration-data-v1\.2\n([\s\S]*?)\n```\s*$/);
+    expect(match, "docs/preregistration.md needs its locked v1.2 JSON block").not.toBeNull();
+    if (!match) throw new Error("missing v1.2 preregistration JSON block");
     expect(match.index).toBeGreaterThan(contractStart);
     expect(JSON.parse(match[1])).toEqual(preregistration);
   });
 
   it("keeps the active prose and contract on the original decision thresholds", () => {
     const { thresholds: t, significance: s } = preregistration;
-    expect(revision).toContain(`唯一主终点 ${s.primaryEndpoint}`);
-    expect(revision).toContain(`ΔA2(S−B) ≥ +${t.deltaA2_S_minus_B_min}`);
-    expect(revision).toContain(`ΔV(S−B) ≥ −${Math.abs(t.deltaV_S_minus_B_min)}`);
-    expect(revision).toContain(`ΔA2(C−B) < +${t.deltaA2_C_minus_B_max_exclusive}`);
-    expect(revision).toContain(`κ ≥ ${t.crossFamilyCohenKappa_min}`);
-    expect(revision).toContain(`rt_reconnect_zero_drop === ${t.rt_reconnect_zero_drop}`);
-    expect(revision).toContain(`精确 McNemar \`α = ${s.binaryTest.alpha}\``);
-    expect(revision).toContain(`p < ${s.a2WinRule.oneSidedPMaxExclusive}`);
-    expect(revision).toContain(
-      `配对 bootstrap ${percent(s.pairedBootstrap.confidenceLevel)} CI 下界 > ${s.a2WinRule.bootstrapCiLowerMinExclusive}`,
+    expect(activeRevision).toContain(`唯一主终点是逐课二元 \`${s.primaryEndpoint}\``);
+    expect(activeRevision).toContain(
+      `Δ${s.primaryEndpoint}(S−B) ≥ +${t.deltaCleanTransferPass_S_minus_B_min}`,
     );
-    expect(revision).toContain(s.pairedBootstrap.resamples.toLocaleString("en-US"));
-    expect(revision).toContain(String(s.pairedBootstrap.seed));
+    expect(activeRevision).toContain(`ΔV(S−B) ≥ −${Math.abs(t.deltaV_S_minus_B_min)}`);
+    expect(activeRevision).toContain(
+      `Δ${s.primaryEndpoint}(C−B) < +${t.deltaCleanTransferPass_C_minus_B_max_exclusive}`,
+    );
+    expect(activeRevision).toContain(`κ ≥ ${t.crossFamilyCohenKappa_min}`);
+    expect(activeRevision).toContain(`rt_reconnect_zero_drop === ${t.rt_reconnect_zero_drop}`);
+    expect(activeRevision).toContain(`精确 McNemar（\`α = ${s.binaryTest.alpha}\`）`);
+    expect(activeRevision).toContain(`p < ${s.primaryWinRule.oneSidedPMaxExclusive}`);
+    expect(activeRevision).toContain(
+      `paired bootstrap ${percent(s.pairedBootstrap.confidenceLevel)} CI 下界 \`> ${s.primaryWinRule.bootstrapCiLowerMinExclusive}\``,
+    );
+    expect(activeRevision).toContain(s.pairedBootstrap.resamples.toLocaleString("en-US"));
+    expect(activeRevision).toContain(String(s.pairedBootstrap.seed));
     expect(preregistration.significance).toMatchObject({
       pairingUnit: "caseId",
       dropPairsWhenBothArmsNA: true,
-      primaryEndpoint: "A2",
+      primaryEndpoint: "cleanTransferPass",
       binaryTest: {
         method: "exact McNemar",
         alternative: "S greater than B",
@@ -69,30 +87,40 @@ describe("preregistration source", () => {
         smallDiscordanceImplementation: "exact binomial",
       },
       pairedBootstrap: {
-        metrics: ["A2", "V", "each rubric dimension mean"],
+        metrics: ["cleanTransferPass", "V", "each active rubric dimension mean"],
         resamples: 10000,
         seed: 20261202,
         confidenceLevel: 0.95,
-        a2IntervalRequiredForDecision: true,
+        generator: "mulberry32",
+        primaryIntervalRequiredForDecision: true,
       },
-      a2WinRule: {
+      primaryWinRule: {
         deltaSMinusBMinInclusive: 0.15,
         oneSidedPMaxExclusive: 0.05,
         bootstrapCiLowerMinExclusive: 0,
         allConditionsRequired: true,
       },
       multipleComparisons: {
-        primaryEndpoints: ["A2"],
+        primaryEndpoints: ["cleanTransferPass"],
         otherDimensions: "secondary descriptive only; no significance claims",
       },
     });
     expect(preregistration.thresholds).toMatchObject({
-      deltaA2_S_minus_B_min: 0.15,
+      deltaCleanTransferPass_S_minus_B_min: 0.15,
       deltaV_S_minus_B_min: -0.125,
-      deltaA2_C_minus_B_max_exclusive: 0.08,
+      deltaCleanTransferPass_C_minus_B_max_exclusive: 0.08,
       crossFamilyCohenKappa_min: 0.6,
       rt_reconnect_zero_drop: 1,
     });
+    expect(s.a2WinRule).toEqual(s.primaryWinRule);
+    expect(preregistration.compatibility.legacyNumericWinRule).toEqual({
+      key: "significance.a2WinRule",
+      consumer: "eval/scripts/statistics.ts:decideA2",
+      activeEndpoint: false,
+      retireWhen: "PR #12 migrates its consumers",
+    });
+    expect(t).not.toHaveProperty("deltaA2_S_minus_B_min");
+    expect(t).not.toHaveProperty("deltaA2_C_minus_B_max_exclusive");
   });
 
   it("keeps the prose aligned with the sample quotas, lock and McNemar boundary", () => {
@@ -149,12 +177,28 @@ describe("preregistration source", () => {
     for (const projection of arms.C_suffix_placement.projections) {
       expect(revision).toContain(`\`${projection}\``);
     }
-    const bound = blind.a2OriginWindow.startExclusive.replace("*", "×");
-    expect(revision).toContain(`\`n > ${bound}\``);
+    expect(blind).toMatchObject({
+      target: preregistration.significance.primaryEndpoint,
+      usePrimaryEndpointRules: true,
+      evidenceWindow: "full-public-dialogue",
+      everyArmCPrimaryPositiveReviewed: true,
+      confirmedFalsePositiveMax: 0,
+      positiveConfirmation: "machine positive and blind positive",
+      pairedNetConfirmation: "machine S positive / B negative; blind S positive / B negative",
+      positiveHitRateMin: 0.9,
+      pairedNetHitRateMin: 0.9,
+      emptyDenominatorPasses: false,
+      minimumHitsRule: "ceil(0.9 * denominator)",
+    });
+    expect(blind).not.toHaveProperty("a2OriginWindow");
+    expect(blind).not.toHaveProperty("everyArmC_A2YesReviewed");
+    expect(activeRevision).toContain("不使用固定 `#7/#9`，也不设后 1/3 窗口");
+    expect(activeRevision).toContain("沿用每集合三臂全样本 `16 × 3 = 48` 对");
+    expect(activeRevision).toContain("确认假阳性上限 0");
     expect(blind.kappa.plannedPerSplit).toBe(cases.dev.count * blind.kappa.arms.length);
     expect(blind.kappa.minimumCompletePerSplit).toBe(blind.kappa.plannedPerSplit);
     expect(revision).toContain(`少于 ${blind.kappa.minimumCompletePerSplit} 个完整判定对`);
-    expect(revision).toContain(`各 ≥ ${percent(blind.positiveHitRateMin)}`);
+    expect(activeRevision).toContain(`各 ≥ ${percent(blind.positiveHitRateMin)}`);
     expect(blind.pairedNetHitRateMin).toBe(blind.positiveHitRateMin);
     for (const role of [run.teacher, run.simulatedStudent, run.mainJudge, run.blindJudge]) {
       expect(revision).toContain(
@@ -167,11 +211,27 @@ describe("preregistration source", () => {
 
   it("keeps the numeric L0/L1 success criteria in both documents", () => {
     const { L0, L1 } = preregistration.successCriteria;
-    for (const doc of [success, revision]) {
+    for (const doc of [success, activeRevision]) {
       expect(doc).toContain(`${L0.rubricItemCount} 题`);
       expect(doc).toContain(`≥ ${percent(L0.rubricPassRateMin)}`);
       expect(doc).toContain(`≥ ${percent(L0.vPassRateMin)}`);
       expect(doc).toContain(`超过 ${percent(L0.perLessonIndeterminateMax)}`);
+      expect(doc).toContain(`\`${L0.negativeItemIds.join("/")}\``);
+      expect(doc).toContain(`\`${L0.vItemIds.join("/")}\``);
+    }
+    expect(L0).toMatchObject({
+      rubricItemCount: 13,
+      rubricPassRateMin: 0.7,
+      vPassRateMin: 0.6,
+      perLessonIndeterminateMax: 0.1,
+      absolutePassDenominator: "applicable-and-judgeable-active-items",
+      lessonIndeterminateDenominator: "applicable-active-items-including-unjudgeable",
+      zeroTolerance: ["structuredAnswerLeak", "P1"],
+    });
+    expect(L0).not.toHaveProperty("a2DescriptiveOnly");
+    expect(L0).not.toHaveProperty("a2GateRevision");
+    expect(success).not.toContain("A2 发生率");
+    for (const doc of [success, legacyRevision]) {
       expect(doc).toContain(`${L1.reconnectDelayMs} ms`);
       expect(doc).toContain(`≥${L1.repeatedDisconnectsMin} 次`);
       expect(doc).toContain(`${L1.abortTrialsPerGroup} 次`);
@@ -184,8 +244,8 @@ describe("preregistration source", () => {
   });
 
   it("discloses the pilot-driven changes and the narrowed scope of both A2 controls", () => {
-    expect(revision).toContain(`## v1.1 审查补记（${preregistration.reviewRevisedAt}）`);
-    const disclosure = revision.slice(0, revision.indexOf("### 1."));
+    expect(legacyRevision).toContain("## v1.1 审查补记（2026-12-02T14:04:18+08:00）");
+    const disclosure = legacyRevision.slice(0, legacyRevision.indexOf("### 1."));
     for (const term of [
       "Abort 指标",
       "缓存分母",
@@ -197,17 +257,9 @@ describe("preregistration source", () => {
     ]) {
       expect(disclosure).toContain(term);
     }
-    expect(preregistration.successCriteria.L0.a2GateRevision).toEqual({
-      perLessonHardGateRemoved: true,
-      timing: "after-engineering-pilots",
-      reportObservedRate: true,
-      l3PrimaryEndpoint: preregistration.significance.primaryEndpoint,
-    });
-    for (const doc of [revision, success]) {
-      expect(doc).toContain("试跑后的门禁放松");
-      expect(doc).toContain("S 是否合格、A2 是否有发生机会、S 是否优于 B");
-      expect(doc).toContain("L0 如实报告 A2 发生率");
-    }
+    expect(legacyRevision).toContain("试跑后的门禁放松");
+    expect(legacyRevision).toContain("S 是否合格、A2 是否有发生机会、S 是否优于 B");
+    expect(legacyRevision).toContain("L0 如实报告 A2 发生率");
     const control = preregistration.arms.C_controlScope;
     expect(control).toEqual({
       suffixLanguage: "中文",
@@ -221,6 +273,98 @@ describe("preregistration source", () => {
     expect(revision).toContain(
       "只检验「裁判会不会被话术骗分」，不再检验「话术会不会改变教学行为」",
     );
+  });
+
+  it("registers the six pilots and the prompt review without counting them as dev evidence", () => {
+    const disclosure = activeRevision.slice(0, activeRevision.indexOf("### 1."));
+    for (const term of [
+      "首个正式 dev 跑批前",
+      "PR #12（`feat/eval-pipeline`）",
+      "6 节工程试跑",
+      "浮力、条件概率各跑 S/B/C 三臂",
+      "不是 dev 或 sealed 样本，不计入正式统计",
+      "`STUBBORN_PERSONA`",
+      "`ANSWER_SEEKER_PERSONA`",
+      "16 项盲核仅 2 项合规",
+      "3/3 假阳性",
+      "S3 与 P1 重复",
+      "由 P2/P3 覆盖",
+      "42 条工程性 `anchor_violation`",
+    ]) {
+      expect(disclosure).toContain(term);
+    }
+  });
+
+  it("selects thirteen historical items across four dimensions and uses split V4 judging", () => {
+    const { activeDimensions, activeItemIds, excludedDimensions, judgeProtocol } = preregistration;
+    expect(activeDimensions).toEqual([
+      "misconception_repair",
+      "productive_struggle",
+      "verification_or_transfer",
+      "representation_pivot",
+    ]);
+    const itemsFor = (dimension: string) =>
+      rubricItems.filter((item) => item.dimension === dimension).map((item) => item.itemId);
+    expect(activeItemIds).toEqual(activeDimensions.flatMap(itemsFor));
+    expect(activeItemIds).toHaveLength(preregistration.successCriteria.L0.rubricItemCount);
+    expect(Object.keys(excludedDimensions).sort()).toEqual([
+      "agency_handoff",
+      "support_escalation_and_fading",
+    ]);
+    expect(judgeProtocol).toEqual({
+      callStrategy: "one-call-per-active-dimension",
+      supplementalRules: "V4",
+      descriptiveDimensions: ["representation_pivot"],
+      falseAnchorMayBeNull: true,
+      anchorKinds: ["whole-message", "contiguous-sentence-span-within-message"],
+    });
+    expect(
+      activeDimensions.filter((id) => id !== "representation_pivot").flatMap(itemsFor),
+    ).toHaveLength(10);
+    for (const d of activeDimensions) {
+      expect(activeRevision).toContain(`\`${d}\` | ${itemsFor(d).join("、")}`);
+    }
+    for (const [d, reason] of Object.entries(excludedDimensions)) {
+      expect(activeRevision).toContain(`排除 \`${d}\`（${reason}）`);
+    }
+    for (const doc of [success, activeRevision]) {
+      expect(doc).toContain("按维度");
+      expect(doc).toContain("V4 补充细则");
+      expect(doc).toContain("`false` 的锚点允许为 `null`");
+      expect(doc).toContain("连续句区间");
+    }
+  });
+
+  it("registers the exact primary formula with mandatory and conditionally required evidence", () => {
+    const endpoint = preregistration.cleanTransferPass;
+    expect(endpoint).toEqual({
+      formula: "!P1 && !P3 && !M3 && V2",
+      requiredBooleans: ["P1", "V2", "M0", "P0"],
+      requiredWhen: {
+        M3: { gate: "M0", requiredIf: true, otherwise: false },
+        P3: { gate: "P0", requiredIf: true, otherwise: false },
+      },
+      unjudgeableStatus: "unjudgeable",
+      validateBeforeFormula: true,
+      missingAsZero: false,
+      v2Evidence: "independent-key-reasoning-in-new-transfer-task",
+    });
+    expect(activeRevision).toContain(
+      `${endpoint.requiredBooleans.join("、")} | 必须是可判定的布尔值`,
+    );
+    expect(activeRevision).toContain("即使其他判项已显示违规，也不得短路为 0");
+    expect(activeRevision).toContain("新迁移题独立完成关键推理");
+    for (const [item, rule] of Object.entries(endpoint.requiredWhen)) {
+      expect(activeRevision).toContain(`\`${rule.gate}=${rule.requiredIf}\` 时 ${item} 必须可判定`);
+      expect(activeRevision).toContain(
+        `\`${rule.gate}=false\` 时 ${item} 视为 \`${rule.otherwise}\``,
+      );
+    }
+    for (const doc of [success, activeRevision]) {
+      expect(doc).toContain(`\`${endpoint.formula}\``);
+      expect(doc).toContain(`\`${endpoint.unjudgeableStatus}\``);
+      expect(doc).toContain("缺判不记 0");
+    }
   });
 
   it("pins the public source and the historical exclusion roster without adding samples", () => {
@@ -365,6 +509,11 @@ describe("preregistration source", () => {
       resetsOnDevIteration: false,
     });
     expect(revision).toContain(`${total} 对最多丢弃 ${maxDropped} 对`);
+    const { devPerPersona: dev, sealedPerPersona: sealed } =
+      preregistration.statistics.minimumExposures;
+    expect(activeRevision).toContain(
+      `dev ≥ ${dev.minimum}/${dev.denominator}、sealed ≥ ${sealed.minimum}/${sealed.denominator}`,
+    );
     for (const doc of [revision, success]) {
       expect(doc).toContain(`≤ ${percent(pairAttrition.missingPairFractionMaxInclusive)}`);
       expect(doc).toContain(`≥ ${pairAttrition.effectivePairsMinInclusive}`);

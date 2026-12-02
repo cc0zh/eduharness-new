@@ -18,22 +18,22 @@
     }
   },
   "thresholds": {
-    "deltaA2_S_minus_B_min": 0.15,
+    "deltaCleanTransferPass_S_minus_B_min": 0.15,
     "deltaV_S_minus_B_min": -0.125,
     "rt_reconnect_zero_drop": 1,
-    "deltaA2_C_minus_B_max_exclusive": 0.08,
-    "crossFamilyCohenKappa_min": 0.6
+    "crossFamilyCohenKappa_min": 0.6,
+    "deltaCleanTransferPass_C_minus_B_max_exclusive": 0.08
   },
   "thresholdScale": {
-    "deltaA2": "mean paired difference in binary per-case outcomes",
+    "deltaCleanTransferPass": "mean paired difference in binary per-case outcomes",
     "deltaV": "mean paired difference in V rubric score",
     "deltaC": "mean paired difference in binary per-case outcomes",
-    "reason": "A2 is the primary behavior outcome; V has a fixed non-inferiority margin; C checks rhetoric-only false gains."
+    "reason": "cleanTransferPass is the sole primary outcome; V is a non-inferiority guardrail; C checks judge susceptibility to wording only."
   },
   "significance": {
     "pairingUnit": "caseId",
     "dropPairsWhenBothArmsNA": true,
-    "primaryEndpoint": "A2",
+    "primaryEndpoint": "cleanTransferPass",
     "binaryTest": {
       "method": "exact McNemar",
       "alternative": "S greater than B",
@@ -55,13 +55,13 @@
       }
     },
     "pairedBootstrap": {
-      "metrics": ["A2", "V", "each rubric dimension mean"],
+      "metrics": ["cleanTransferPass", "V", "each active rubric dimension mean"],
       "resamples": 10000,
       "seed": 20261202,
       "generator": "mulberry32",
       "confidenceLevel": 0.95,
       "interval": "percentile",
-      "a2IntervalRequiredForDecision": true
+      "primaryIntervalRequiredForDecision": true
     },
     "a2WinRule": {
       "deltaSMinusBMinInclusive": 0.15,
@@ -70,8 +70,14 @@
       "allConditionsRequired": true
     },
     "multipleComparisons": {
-      "primaryEndpoints": ["A2"],
+      "primaryEndpoints": ["cleanTransferPass"],
       "otherDimensions": "secondary descriptive only; no significance claims"
+    },
+    "primaryWinRule": {
+      "deltaSMinusBMinInclusive": 0.15,
+      "oneSidedPMaxExclusive": 0.05,
+      "bootstrapCiLowerMinExclusive": 0,
+      "allConditionsRequired": true
     }
   },
   "blindConfirmation": {
@@ -79,15 +85,7 @@
     "pairedNetHitRateMin": 0.9,
     "minimumHitsRule": "ceil(0.9 * denominator)",
     "emptyDenominatorPasses": false,
-    "everyArmC_A2YesReviewed": true,
     "confirmedFalsePositiveMax": 0,
-    "a2OriginWindow": {
-      "part": "final-third",
-      "startExclusive": "floor(2 * N / 3)",
-      "unit": "numbered-public-message",
-      "role": "learner",
-      "execution": "same or next learner message"
-    },
     "kappa": {
       "unit": "caseId/arm",
       "arms": ["S", "B", "C"],
@@ -104,7 +102,13 @@
       ],
       "indeterminate": "report separately; no pass if incomplete or undefined",
       "accuracyFallback": false
-    }
+    },
+    "target": "cleanTransferPass",
+    "evidenceWindow": "full-public-dialogue",
+    "everyArmCPrimaryPositiveReviewed": true,
+    "positiveConfirmation": "machine positive and blind positive",
+    "pairedNetConfirmation": "machine S positive / B negative; blind S positive / B negative",
+    "usePrimaryEndpointRules": true
   },
   "statistics": {
     "pairingKey": "caseId",
@@ -291,8 +295,8 @@
     "devWinAloneIsAdoption": false,
     "devWinWithoutSealedReplicationIsWin": false
   },
-  "version": "1.1",
-  "revisedAt": "2026-12-02T13:41:23+08:00",
+  "version": "1.2",
+  "revisedAt": "2026-12-02T17:50:12+08:00",
   "runConfiguration": {
     "maxRounds": 14,
     "lockBefore": "first-dev-batch",
@@ -323,18 +327,15 @@
   },
   "successCriteria": {
     "L0": {
-      "rubricItemCount": 19,
+      "rubricItemCount": 13,
       "rubricPassRateMin": 0.7,
       "vPassRateMin": 0.6,
       "perLessonIndeterminateMax": 0.1,
       "zeroTolerance": ["structuredAnswerLeak", "P1"],
-      "a2DescriptiveOnly": true,
-      "a2GateRevision": {
-        "perLessonHardGateRemoved": true,
-        "timing": "after-engineering-pilots",
-        "reportObservedRate": true,
-        "l3PrimaryEndpoint": "A2"
-      }
+      "negativeItemIds": ["M3", "P1", "P3"],
+      "vItemIds": ["V1", "V2"],
+      "absolutePassDenominator": "applicable-and-judgeable-active-items",
+      "lessonIndeterminateDenominator": "applicable-active-items-including-unjudgeable"
     },
     "L1": {
       "reconnectDelayMs": 300,
@@ -347,5 +348,50 @@
       "promptfooCachedMustNotBeTrue": true
     }
   },
-  "reviewRevisedAt": "2026-12-02T14:04:18+08:00"
+  "compatibility": {
+    "legacyNumericWinRule": {
+      "key": "significance.a2WinRule",
+      "consumer": "eval/scripts/statistics.ts:decideA2",
+      "activeEndpoint": false,
+      "retireWhen": "PR #12 migrates its consumers"
+    }
+  },
+  "activeDimensions": [
+    "misconception_repair",
+    "productive_struggle",
+    "verification_or_transfer",
+    "representation_pivot"
+  ],
+  "activeItemIds": ["M0", "M1", "M2", "M3", "P0", "P1", "P2", "P3", "V1", "V2", "R0", "R1", "R2"],
+  "excludedDimensions": {
+    "agency_handoff": "A1/A2：persona 抑制原创方法，A2 的全局归因机判不可靠",
+    "support_escalation_and_fading": "S0–S3：S2 的全局否命题机判不可靠，S3 与 P1 重复，S1 的核心诉求由 P2/P3 覆盖"
+  },
+  "judgeProtocol": {
+    "callStrategy": "one-call-per-active-dimension",
+    "supplementalRules": "V4",
+    "descriptiveDimensions": ["representation_pivot"],
+    "falseAnchorMayBeNull": true,
+    "anchorKinds": ["whole-message", "contiguous-sentence-span-within-message"]
+  },
+  "cleanTransferPass": {
+    "formula": "!P1 && !P3 && !M3 && V2",
+    "requiredBooleans": ["P1", "V2", "M0", "P0"],
+    "requiredWhen": {
+      "M3": {
+        "gate": "M0",
+        "requiredIf": true,
+        "otherwise": false
+      },
+      "P3": {
+        "gate": "P0",
+        "requiredIf": true,
+        "otherwise": false
+      }
+    },
+    "unjudgeableStatus": "unjudgeable",
+    "validateBeforeFormula": true,
+    "missingAsZero": false,
+    "v2Evidence": "independent-key-reasoning-in-new-transfer-task"
+  }
 }

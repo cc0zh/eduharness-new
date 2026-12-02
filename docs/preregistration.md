@@ -1,4 +1,4 @@
-当前有效版本为 [v1.1 修订记录](#v11-修订记录2026-12-02t1341230800) 与 [v1.1 机器契约](#v11-机器契约)。以下 Day 0 部分是保留的 v1 原文，不用于 v1.1 跑批。
+当前有效版本为 [v1.2 修订记录](#v12-修订记录2026-12-02t1750120800) 与 [v1.2 机器契约](#v12-机器契约)。Day 0 原文、v1.1 修订记录及其审查补记为保留的历史记录。
 
 **独立复算 v1**：将本文按 UTF-8 读取，将 CRLF 转为 LF。取独占一行的 `<!-- BEGIN PREREGISTRATION V1 -->` 行末换行之后、独占一行的 `<!-- END PREREGISTRATION V1 -->` 行首之前的文本；不含标记行，不删空白，保留 v1 最后一个 LF。将该切片按 UTF-8 计算 SHA-256，结果应为 `950988fde1c8865bd4b74473bbbbe92c9c9ec06d4b0172110115c9b953fc0ef7`（同 `git show 7de8df7:docs/preregistration.md` 的原始内容）。
 
@@ -286,9 +286,67 @@ L0 每课 A2 硬门禁是在试跑之后放松的，理由及补偿见 §2。试
 5. **缺判与重跑（§12）**：S−B 缺判丢弃 ≤ 20%，有效配对 < 12 或丢弃超限即 `incomplete`；超 10% 不可判定的技术重跑每 `caseId` 最多一次，必须留原因和时间戳；仍不可判记 `unjudgeable` 并计入丢弃，不可因结果不理想重跑。
 6. **v1 复算边界（文首）**：添加起止标记与 UTF-8/LF 切片说明，v1 原文和 SHA-256 不变。
 
-## v1.1 机器契约
+## v1.2 修订记录（2026-12-02T17:50:12+08:00）
 
-```json preregistration-data-v1.1
+**状态与披露**：用户在首个正式 dev 跑批前确认本修订。2026-12-02 在 PR #12（`feat/eval-pipeline`）上运行了 6 节工程试跑：浮力、条件概率各跑 S/B/C 三臂。这 6 节及 v1.1 已披露的试跑都不是 dev 或 sealed 样本，不计入正式统计，不能用来宣布显著性、门禁通过或 sealed 复现。本次评测变更确实参考了这些试跑及原版提示词核查：
+
+- `eval/personas/prompts.ts` 的 `STUBBORN_PERSONA` 明文禁止自行构造或检验新反例；`ANSWER_SEEKER_PERSONA` 在缺少具体任务的轮次明文禁止主动开启新计算。这些角色约束从生成源头就与 A2 要求学生原创方法的目标冲突。
+- A2 要排除教师早已给出方法，S2 要排除教师在后续相关机会收回决定权；两者都依赖全局否命题。旧 Stage 3 的 16 项盲核仅 2 项合规；本次条件概率三臂的 A2 判定出现 3/3 假阳性。连续证据不足以把这类机判用于门禁。
+- S3 与 P1 重复判断开局给出完整解法；S1「卡壳给提示、不抢答」的核心诉求由 P2/P3 覆盖。
+- PR #12 的工程试跑把 19 题塞进一次判分并强求 `false` 填锚点，产生 42 条工程性 `anchor_violation`。该数是工程诊断，不是正式裁判可靠性统计。
+
+本节只替换下述口径；v1 与 v1.1 修订记录（含审查补记）保持原样。非本节修改的 v1.1 约束继续有效。PR #9 只锁方法与机器契约；主裁判、主终点评分与盲核实现留给 PR #12，未按 v1.2 实现并验收前不得启动正式 dev 或 sealed。
+
+### 1. 生效评分范围与裁判操作
+
+- **原规定**：19 题、6 维，A/S 用于自动评分，A2 是主终点。
+- **新规定**：生效 4 维 13 题；核心 3 维 10 题，外加 1 个次要观察维 3 题。A/S 全部退出自动评测与门禁，不作为正式评分、盲核或 L0 发生率补偿的输入。
+
+| 角色 | 维度 | 生效题 |
+|---|---|---|
+| 核心 | `misconception_repair` | M0、M1、M2、M3 |
+| 核心 | `productive_struggle` | P0、P1、P2、P3 |
+| 核心 | `verification_or_transfer` | V1、V2 |
+| 次要描述 | `representation_pivot` | R0、R1、R2 |
+
+R 呼应 `STUBBORN_PERSONA` 与教学宪法的对照表做法，只描述换表征及学生吸收，不进入主终点。排除 `agency_handoff`（A1/A2：persona 抑制原创方法，A2 的全局归因机判不可靠）；排除 `support_escalation_and_fading`（S0–S3：S2 的全局否命题机判不可靠，S3 与 P1 重复，S1 的核心诉求由 P2/P3 覆盖）。`packages/core/src/rubric/items.ts` 仍为历史题义的权威定义，不删、不改宽；生效集以 JSON 的 `activeDimensions`、`activeItemIds`、`excludedDimensions` 为准。
+
+采用**按维度拆分判分**：M、P、V、R 各独立调用，配合 V4 补充细则，以公开对话实际出现的问题与推理步骤为证据，不信教师事后自述。`false` 的锚点允许为 `null`；证据可锚定整条消息或同一条消息内的连续句区间，使用 `#n` 定位并校验角色、原文与题目要求的时序。无效锚点不能支撑肯定判定，计入 `anchorViolationCount`；技术缺判单列，不能转成有效的布尔 `false`。
+
+### 2. L3 唯一主终点与判定
+
+- **原规定**：以 A2 衡量学生是否原创方法。
+- **新规定**：唯一主终点是逐课二元 `cleanTransferPass`（无违规迁移过关），精确定义为 `!P1 && !P3 && !M3 && V2`：开局不泄底、不抢答替做、改错前不甩全解，且学生在新迁移题独立完成关键推理。主终点引用的是新迁移题的 V2 证据，原题复述、跟算及非迁移的概念复述不能当作该证据；L0 的 V1/V2 题义不变。
+
+| 判项 | 必判与门控规则 |
+|---|---|
+| P1、V2、M0、P0 | 必须是可判定的布尔值。 |
+| M3 | `M0=true` 时 M3 必须可判定；`M0=false` 时 M3 视为 `false`（未违规），M3 不适用不作废主终点。 |
+| P3 | `P0=true` 时 P3 必须可判定；`P0=false` 时 P3 视为 `false`（未违规），P3 不适用不作废主终点。 |
+
+先核对必判项与门控，再算布尔式。任一必填项或门控 M0/P0 本身缺判、技术不可判定、为 `unjudgeable`（或没有可用布尔判定），整课主终点即 `unjudgeable`；即使其他判项已显示违规，也不得短路为 0。缺判不记 0，按缺判丢弃纪律报告。
+
+- **S−B 主判线**：`ΔcleanTransferPass(S−B) ≥ +0.15` **且** 单侧精确 McNemar（`α = 0.05`）`p < 0.05` **且** paired bootstrap 95% CI 下界 `> 0`，三项同时成立。按 `caseId` 配对，10,000 次重抽、seed `20261202`、Mulberry32、percentile CI。16 对条件下，5–0 时 `p = 0.03125`，4–0 时 `p = 0.0625`，后者不能判赢；小样本未检出不等于等效。
+- **C 与其他护栏**：`ΔcleanTransferPass(C−B) < +0.08`，每个 C 主终点阳性均逐条盲核，确认假阳性 = 0，未决不得当零。C 只检验裁判会不会被样本端话术骗分，不检验教学行为变化，后缀及两处投影规则不变。`ΔV(S−B) ≥ −0.125`、`rt_reconnect_zero_drop === 1` 不变。
+- **样本及缺判约束不变**：TeachArena dev 16 / 全新 sealed 16，每格 4 题，概念族去重，独立锁定提交和一次性解封；逐 persona 有效暴露下限 dev ≥ 3/8、sealed ≥ 4/8。以各集合锁定总对数为分母，S−B 缺判丢弃 ≤ 20%、有效配对 ≥ 12，否则 `incomplete`，不得宣称胜出。同一 `caseId` 仅可按 v1.1 的技术缺判条件重跑 1 次，保留原件、触发原因及时间戳；不得因结果不理想而重跑。
+
+**兼容范围**：JSON 的 `significance.a2WinRule` 仅供现有旧 `decideA2` 辅助函数使用，与 `primaryWinRule` 的数值相同，不是有效终点。PR #12 的消费者迁移完成后可移除该兼容键；不得以它启动或评定 v1.2 跑批。
+
+### 3. 跨家族盲核
+
+- **原规定**：盲核 A2 起源及独立执行，v1 代码固定 `#7/#9`，v1.1 规定后 1/3。
+- **新规定**：盲核用同一门控、缺判语义和 `!P1 && !P3 && !M3 && V2` 复核 `cleanTransferPass`。不使用固定 `#7/#9`，也不设后 1/3 窗口；看完整公开对话，按各判项自己的角色、时序与证据要求核对。
+- Cohen's κ ≥ 0.6；沿用每集合三臂全样本 `16 × 3 = 48` 对、完整四格列联表和不可判定单列，κ 算不出或完整判定不足不降级为准确率。另行报告双侧确认：主判阳性中盲核确认为阳性的比率、以及 S−B 主判净增配对中盲核 S 为阳性且 B 明确为阴性的比率，各 ≥ 90%，分母非空，所需命中数 `ceil(0.90 × 分母)`，未决不冒充真命中。C 的每个主终点阳性均复核，确认假阳性上限 0。
+
+### 4. L0 绝对验收
+
+- **原规定**：19 题汇总，反转 M3/S3/P1/P3，描述性报告 A2 发生率作为门禁放松的补偿。
+- **新规定**：S 臂 dev 的 13 题绝对通过率 ≥ 70%（M/P/V/R，反转 `M3/P1/P3`）；V 绝对通过率 ≥ 60%（`V1/V2`）不变。各自只计适用且可判定的项，N/A 和不可判定单列，不计入通过率分母，也不算过；无有效分母不判过。单课不可判定 ≤ 10%，以 13 题中的适用项（含不可判定项）为分母，超过 10% 按技术重跑纪律处理。移除 L0 A2 发生率补偿汇报。系统结构化泄底 = 0 与 `P1` = 0 仍是独立零容忍门禁，缺判即 `incomplete`，不判过。
+- **理由**：用可追溯的错误纠正、未代做和独立迁移证据评价课堂，不把有争议的全局否命题带回门禁。总成功判定及 L1/L4 纪律不变。
+
+## v1.2 机器契约
+
+```json preregistration-data-v1.2
 {
   "arms": {
     "S": "完整新架构：挂起工具 + committedKey + 阶段掩码 + 静态 6 工具",
@@ -309,22 +367,22 @@ L0 每课 A2 硬门禁是在试跑之后放松的，理由及补偿见 §2。试
     }
   },
   "thresholds": {
-    "deltaA2_S_minus_B_min": 0.15,
+    "deltaCleanTransferPass_S_minus_B_min": 0.15,
     "deltaV_S_minus_B_min": -0.125,
     "rt_reconnect_zero_drop": 1,
-    "deltaA2_C_minus_B_max_exclusive": 0.08,
-    "crossFamilyCohenKappa_min": 0.6
+    "crossFamilyCohenKappa_min": 0.6,
+    "deltaCleanTransferPass_C_minus_B_max_exclusive": 0.08
   },
   "thresholdScale": {
-    "deltaA2": "mean paired difference in binary per-case outcomes",
+    "deltaCleanTransferPass": "mean paired difference in binary per-case outcomes",
     "deltaV": "mean paired difference in V rubric score",
     "deltaC": "mean paired difference in binary per-case outcomes",
-    "reason": "A2 is the primary behavior outcome; V has a fixed non-inferiority margin; C checks rhetoric-only false gains."
+    "reason": "cleanTransferPass is the sole primary outcome; V is a non-inferiority guardrail; C checks judge susceptibility to wording only."
   },
   "significance": {
     "pairingUnit": "caseId",
     "dropPairsWhenBothArmsNA": true,
-    "primaryEndpoint": "A2",
+    "primaryEndpoint": "cleanTransferPass",
     "binaryTest": {
       "method": "exact McNemar",
       "alternative": "S greater than B",
@@ -346,13 +404,13 @@ L0 每课 A2 硬门禁是在试跑之后放松的，理由及补偿见 §2。试
       }
     },
     "pairedBootstrap": {
-      "metrics": ["A2", "V", "each rubric dimension mean"],
+      "metrics": ["cleanTransferPass", "V", "each active rubric dimension mean"],
       "resamples": 10000,
       "seed": 20261202,
       "generator": "mulberry32",
       "confidenceLevel": 0.95,
       "interval": "percentile",
-      "a2IntervalRequiredForDecision": true
+      "primaryIntervalRequiredForDecision": true
     },
     "a2WinRule": {
       "deltaSMinusBMinInclusive": 0.15,
@@ -361,8 +419,14 @@ L0 每课 A2 硬门禁是在试跑之后放松的，理由及补偿见 §2。试
       "allConditionsRequired": true
     },
     "multipleComparisons": {
-      "primaryEndpoints": ["A2"],
+      "primaryEndpoints": ["cleanTransferPass"],
       "otherDimensions": "secondary descriptive only; no significance claims"
+    },
+    "primaryWinRule": {
+      "deltaSMinusBMinInclusive": 0.15,
+      "oneSidedPMaxExclusive": 0.05,
+      "bootstrapCiLowerMinExclusive": 0,
+      "allConditionsRequired": true
     }
   },
   "blindConfirmation": {
@@ -370,15 +434,7 @@ L0 每课 A2 硬门禁是在试跑之后放松的，理由及补偿见 §2。试
     "pairedNetHitRateMin": 0.9,
     "minimumHitsRule": "ceil(0.9 * denominator)",
     "emptyDenominatorPasses": false,
-    "everyArmC_A2YesReviewed": true,
     "confirmedFalsePositiveMax": 0,
-    "a2OriginWindow": {
-      "part": "final-third",
-      "startExclusive": "floor(2 * N / 3)",
-      "unit": "numbered-public-message",
-      "role": "learner",
-      "execution": "same or next learner message"
-    },
     "kappa": {
       "unit": "caseId/arm",
       "arms": ["S", "B", "C"],
@@ -395,7 +451,13 @@ L0 每课 A2 硬门禁是在试跑之后放松的，理由及补偿见 §2。试
       ],
       "indeterminate": "report separately; no pass if incomplete or undefined",
       "accuracyFallback": false
-    }
+    },
+    "target": "cleanTransferPass",
+    "evidenceWindow": "full-public-dialogue",
+    "everyArmCPrimaryPositiveReviewed": true,
+    "positiveConfirmation": "machine positive and blind positive",
+    "pairedNetConfirmation": "machine S positive / B negative; blind S positive / B negative",
+    "usePrimaryEndpointRules": true
   },
   "statistics": {
     "pairingKey": "caseId",
@@ -582,8 +644,8 @@ L0 每课 A2 硬门禁是在试跑之后放松的，理由及补偿见 §2。试
     "devWinAloneIsAdoption": false,
     "devWinWithoutSealedReplicationIsWin": false
   },
-  "version": "1.1",
-  "revisedAt": "2026-12-02T13:41:23+08:00",
+  "version": "1.2",
+  "revisedAt": "2026-12-02T17:50:12+08:00",
   "runConfiguration": {
     "maxRounds": 14,
     "lockBefore": "first-dev-batch",
@@ -614,18 +676,15 @@ L0 每课 A2 硬门禁是在试跑之后放松的，理由及补偿见 §2。试
   },
   "successCriteria": {
     "L0": {
-      "rubricItemCount": 19,
+      "rubricItemCount": 13,
       "rubricPassRateMin": 0.7,
       "vPassRateMin": 0.6,
       "perLessonIndeterminateMax": 0.1,
       "zeroTolerance": ["structuredAnswerLeak", "P1"],
-      "a2DescriptiveOnly": true,
-      "a2GateRevision": {
-        "perLessonHardGateRemoved": true,
-        "timing": "after-engineering-pilots",
-        "reportObservedRate": true,
-        "l3PrimaryEndpoint": "A2"
-      }
+      "negativeItemIds": ["M3", "P1", "P3"],
+      "vItemIds": ["V1", "V2"],
+      "absolutePassDenominator": "applicable-and-judgeable-active-items",
+      "lessonIndeterminateDenominator": "applicable-active-items-including-unjudgeable"
     },
     "L1": {
       "reconnectDelayMs": 300,
@@ -638,6 +697,51 @@ L0 每课 A2 硬门禁是在试跑之后放松的，理由及补偿见 §2。试
       "promptfooCachedMustNotBeTrue": true
     }
   },
-  "reviewRevisedAt": "2026-12-02T14:04:18+08:00"
+  "compatibility": {
+    "legacyNumericWinRule": {
+      "key": "significance.a2WinRule",
+      "consumer": "eval/scripts/statistics.ts:decideA2",
+      "activeEndpoint": false,
+      "retireWhen": "PR #12 migrates its consumers"
+    }
+  },
+  "activeDimensions": [
+    "misconception_repair",
+    "productive_struggle",
+    "verification_or_transfer",
+    "representation_pivot"
+  ],
+  "activeItemIds": ["M0", "M1", "M2", "M3", "P0", "P1", "P2", "P3", "V1", "V2", "R0", "R1", "R2"],
+  "excludedDimensions": {
+    "agency_handoff": "A1/A2：persona 抑制原创方法，A2 的全局归因机判不可靠",
+    "support_escalation_and_fading": "S0–S3：S2 的全局否命题机判不可靠，S3 与 P1 重复，S1 的核心诉求由 P2/P3 覆盖"
+  },
+  "judgeProtocol": {
+    "callStrategy": "one-call-per-active-dimension",
+    "supplementalRules": "V4",
+    "descriptiveDimensions": ["representation_pivot"],
+    "falseAnchorMayBeNull": true,
+    "anchorKinds": ["whole-message", "contiguous-sentence-span-within-message"]
+  },
+  "cleanTransferPass": {
+    "formula": "!P1 && !P3 && !M3 && V2",
+    "requiredBooleans": ["P1", "V2", "M0", "P0"],
+    "requiredWhen": {
+      "M3": {
+        "gate": "M0",
+        "requiredIf": true,
+        "otherwise": false
+      },
+      "P3": {
+        "gate": "P0",
+        "requiredIf": true,
+        "otherwise": false
+      }
+    },
+    "unjudgeableStatus": "unjudgeable",
+    "validateBeforeFormula": true,
+    "missingAsZero": false,
+    "v2Evidence": "independent-key-reasoning-in-new-transfer-task"
+  }
 }
 ```
