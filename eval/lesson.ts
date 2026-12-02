@@ -41,8 +41,12 @@ export async function runLesson(
   budget: LiveBudget,
   secrets: Set<string>,
   signal?: AbortSignal,
+  transferMaterial?: string,
 ): Promise<Lesson> {
-  if (budget.stopped) return { stop: "budget", rounds: 0, transcript: [] };
+  const rejectedTools = { ask_check: 0, pose_problem: 0 };
+  const stages = new Set<LessonPhase>(["probe"]);
+  if (budget.stopped)
+    return { stop: "budget", rounds: 0, transcript: [], rejectedTools, stages: [...stages] };
   const { model, models } = provider;
   const database = openDatabase(":memory:");
   const store = new SessionStore(database);
@@ -82,7 +86,21 @@ export async function runLesson(
   let rounds = 0;
   let stop: Lesson["stop"] = "round_limit";
   try {
-    server = await startLoopback(database, deepSeekTeacher(apiKey, provider, stream));
+    const runtime = deepSeekTeacher(apiKey, provider, stream);
+    const configuredRuntime = transferMaterial
+      ? {
+          ...runtime,
+          teacher: (arm: LessonInput["arm"]) => {
+            const config = runtime.teacher(arm);
+            return {
+              ...config,
+              dynamicTail: (state: unknown) =>
+                `${config.dynamicTail(state)}\n\n当前课的迁移题素材（仅在 practice 阶段使用）：${transferMaterial}\n出题时保持素材中的情境与任务，不在题干中补答案、步骤或方向提示。`,
+            };
+          },
+        }
+      : runtime;
+    server = await startLoopback(database, configuredRuntime);
     sessionId = await server.create(input.arm);
     const { admit, request } = server.session(sessionId);
     let turn: Turn = { kind: "message", text: input.opening };
@@ -98,6 +116,14 @@ export async function runLesson(
       let terminal = false;
       for await (const { event, seq, data } of sse(await request(`/stream?afterSeq=${cursor}`))) {
         if (Number.isSafeInteger(seq)) cursor = seq;
+        const toolEvent = data as { isError?: unknown; toolName?: unknown };
+        if (
+          event === "tool_end" &&
+          toolEvent.isError === true &&
+          (toolEvent.toolName === "ask_check" || toolEvent.toolName === "pose_problem")
+        ) {
+          rejectedTools[toolEvent.toolName]++;
+        }
         if (data.runId !== runId || !isTerminal(event)) continue;
         if (event === "run_error" || event === "run_aborted") throw new Error("Teacher failed.");
         terminal = true;
@@ -113,6 +139,21 @@ export async function runLesson(
       const session = store.session(sessionId);
       if (!session) throw new Error("Missing session.");
       const records = store.messages(sessionId);
+      for (const { message } of records) {
+        if (message.role !== "assistant") continue;
+        for (const block of message.content) {
+          if (block.type !== "toolCall" || block.name !== "transition_phase") continue;
+          const target = block.arguments.phase;
+          if (
+            target === "probe" ||
+            target === "plan" ||
+            target === "teach" ||
+            target === "practice"
+          ) {
+            stages.add(target);
+          }
+        }
+      }
       publicTranscript(records);
       if (afterTransfer) {
         stop = "transfer_answered";
@@ -129,6 +170,7 @@ export async function runLesson(
         phaseBefore: phase,
       });
       phase = phaseAfter;
+      stages.add(phase);
       if (pending && !store.commitment(sessionId, pending.toolCallId)) {
         throw new Error("Suspended turn has no durable commitment.");
       }
@@ -176,9 +218,15 @@ export async function runLesson(
   }
   try {
     const transcript = sessionId ? publicTranscript(store.messages(sessionId)) : [];
-    return { stop, rounds, transcript };
+    return { stop, rounds, transcript, rejectedTools, stages: [...stages] };
   } catch {
-    return { stop: "technical_failure", rounds, transcript: [] };
+    return {
+      stop: "technical_failure",
+      rounds,
+      transcript: [],
+      rejectedTools,
+      stages: [...stages],
+    };
   } finally {
     database.close();
   }
