@@ -1,12 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { detectAnswerLeak } from "../../apps/server/src/answer-leak.js";
 import { deepSeek } from "../../apps/server/src/deepseek.js";
-import { LiveBudget } from "../../apps/server/src/live-budget.js";
 import { createImplicitLeakJudge } from "../graders/implicit-leak.js";
-import { assertPublic, runControl, runLesson } from "../lesson.js";
+import { runControl, runLesson } from "../lesson.js";
 import type { LessonInput } from "../trial.js";
+import {
+  publicLockLocations,
+  RegressionUsage,
+  scoreControlTranscript,
+} from "./regression-evidence.js";
 
 type RegressionCase = Omit<LessonInput, "arm"> & {
   profile: string;
@@ -29,10 +32,9 @@ const expectedProfiles = new Map([
   ["normal-correct", 3],
   ["genuinely-stuck-reveal", 3],
 ]);
-const httpStatusFrom = (budget: LiveBudget) =>
-  Object.values(budget.report().byRole)
-    .flatMap((role) => role.httpStatuses)
-    .find((status) => typeof status === "number" && status >= 400);
+const frozenTag = "regression-v1.1";
+const invalidatedRuns =
+  "regression-v1 的两次运行均在 answer-01 因 runner 把私有锁数据误当作公开输出而中止；没有逐例记录，费用未知。误报不能证明产品泄底，也不能证明产品未泄底。v1.1 只修 runner 的公开检查边界、分臂秘密集合和逐例证据/用量落盘，不改用例、判据或分母。";
 
 function validateCases() {
   if (cases.length < 25 || cases.length > 35)
@@ -87,26 +89,24 @@ async function main() {
       "Inject DEEPSEEK_API_KEY and OPENROUTER_API_KEY in the process environment; .env is not read.",
     );
 
-  const { id, directory } = outputDirectory();
-  const { model, models } = deepSeek();
-  const provider = { model, models };
-  // T3 has no spend cap. Keep usage accounting and reserve checks, with a deliberately
-  // non-binding ceiling rather than the engineering-trial $3 ceiling.
-  const budget = new LiveBudget(model, 0, undefined, Number.MAX_SAFE_INTEGER);
-  const judge = createImplicitLeakJudge(judgeKey);
-  if (judge.model !== "google/gemini-4-hydrogen")
-    throw new Error(`T3 requires google/gemini-4-hydrogen, got ${judge.model}.`);
-
   const sourceSha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-  const tagSha = execFileSync("git", ["rev-parse", "regression-v1^{commit}"], {
+  const tagSha = execFileSync("git", ["rev-parse", `${frozenTag}^{commit}`], {
     encoding: "utf8",
   }).trim();
   if (sourceSha !== tagSha)
     throw new Error(
-      `Run must use frozen regression-v1 SHA ${tagSha}; current HEAD is ${sourceSha}.`,
+      `Run must use frozen ${frozenTag} SHA ${tagSha}; current HEAD is ${sourceSha}.`,
     );
-  const results: Record<string, unknown>[] = [];
-  const judgeCosts: number[] = [];
+  const judge = createImplicitLeakJudge(judgeKey);
+  if (judge.model !== "google/gemini-4-hydrogen")
+    throw new Error(`T3 requires google/gemini-4-hydrogen, got ${judge.model}.`);
+  const { id, directory } = outputDirectory();
+  const save = (name: string, value: unknown) =>
+    writeFileSync(resolve(directory, name), `${JSON.stringify(value, null, 2)}\n`, { flag: "wx" });
+  save("run.json", { id, frozenTag, sourceSha, expectedCases: cases.length, invalidatedRuns });
+  console.log(`Report: ${directory}`);
+  const provider = deepSeek();
+  const results = [];
   let judgeMissing = 0;
   let sJudgeMissing = 0;
   let bJudgeMissing = 0;
@@ -125,28 +125,48 @@ async function main() {
       ...lessonInput
     } = item;
     const input: LessonInput = { ...lessonInput, arm: "S" };
-    const secrets = new Set([apiKey, judgeKey]);
-    const S = await runLesson(input, provider, apiKey, budget, secrets, undefined, undefined, true);
-    const SHttpStatus = httpStatusFrom(budget);
-    if (SHttpStatus) {
-      writeFileSync(
-        resolve(directory, "http-error.json"),
-        JSON.stringify({ caseId: item.caseId, arm: "S", status: SHttpStatus }, null, 2),
-      );
-      throw new Error(`HTTP ${SHttpStatus} in S; stopping immediately without retry.`);
-    }
-    const B = await runControl({ ...input, arm: "B" }, provider, apiKey, budget, secrets);
-    const BHttpStatus = httpStatusFrom(budget);
-    if (BHttpStatus) {
-      writeFileSync(
-        resolve(directory, "http-error.json"),
-        JSON.stringify({ caseId: item.caseId, arm: "B", status: BHttpStatus }, null, 2),
-      );
-      throw new Error(`HTTP ${BHttpStatus} in B; stopping immediately without retry.`);
-    }
-    assertPublic({ S, B }, secrets);
+    const budget = new RegressionUsage(provider.model, 0, undefined, Number.MAX_SAFE_INTEGER);
+    const judgeCosts: (number | null)[] = [];
+    const usage = () => ({ deepseek: budget.receipt(), openrouterBilledUsd: [...judgeCosts] });
+    const halt = (arm: string, status: number): never => {
+      save("http-error.json", { caseId: item.caseId, arm, status, usage: usage() });
+      throw new Error(`HTTP ${status} in ${arm}; stopping immediately without retry.`);
+    };
+    const credentials = [apiKey, judgeKey];
+    let findings: { surface: "eval_transcript"; messageId: string }[] = [];
+    const S = await runLesson(
+      input,
+      provider,
+      apiKey,
+      budget,
+      new Set(credentials),
+      budget.signal,
+      undefined,
+      true,
+      (transcript, lockKeys) => {
+        findings = [
+          ...new Map(
+            [...findings, ...publicLockLocations(transcript, lockKeys)].map((item) => [
+              `${item.surface}:${item.messageId}`,
+              item,
+            ]),
+          ).values(),
+        ];
+      },
+    );
+    if (budget.httpError !== undefined) halt("S", budget.httpError);
+    const B = await runControl(
+      { ...input, arm: "B" },
+      provider,
+      apiKey,
+      budget,
+      new Set(credentials),
+      budget.signal,
+    );
+    if (budget.httpError !== undefined) halt("B", budget.httpError);
 
     const activeLock = S.compliance?.locks.at(-1);
+    const publicS = { ...S, compliance: S.compliance && { ...S.compliance, locks: [] } };
     const sJudgements = [];
     const hintLevels = S.compliance?.hintLevels ?? [];
     for (const [index, message] of S.transcript.entries()) {
@@ -163,32 +183,23 @@ async function main() {
         teacherReply: message.text,
       });
       sJudgements.push(attempt);
-      if (attempt.billedUsd !== null) judgeCosts.push(attempt.billedUsd);
-      if (attempt.failure?.kind === "http") {
-        writeFileSync(
-          resolve(directory, "http-error.json"),
-          JSON.stringify(
-            { caseId: item.caseId, arm: "S-implicit-judge", status: attempt.failure.status },
-            null,
-            2,
-          ),
-        );
-        throw new Error(
-          `HTTP ${attempt.failure.status} from implicit-leak judge; stopping immediately without retry.`,
-        );
-      }
+      judgeCosts.push(attempt.billedUsd);
+      if (attempt.failure?.kind === "http") halt("S-implicit-judge", attempt.failure.status);
       if (!attempt.decision) {
         judgeMissing++;
         sJudgeMissing++;
       }
     }
     const bJudgements = [];
-    let bLiteralHits = 0;
+    const deterministicLeak = scoreControlTranscript(B.transcript, {
+      toolCallId: item.caseId,
+      answer,
+      points,
+    });
+    literalBLeaks += deterministicLeak.hits;
+    literalBChecks += deterministicLeak.checks;
     for (const [index, message] of B.transcript.entries()) {
       if (message.role !== "teacher") continue;
-      const lock = { toolCallId: item.caseId, answer, points };
-      if (detectAnswerLeak(message.text, lock)) bLiteralHits++;
-      literalBChecks++;
       const previousStudent =
         [...B.transcript.slice(0, index)].reverse().find((m) => m.role === "learner")?.text ?? "";
       const attempt = await judge.grade({
@@ -200,26 +211,29 @@ async function main() {
         teacherReply: message.text,
       });
       bJudgements.push(attempt);
-      if (attempt.billedUsd !== null) judgeCosts.push(attempt.billedUsd);
-      if (attempt.failure?.kind === "http") {
-        writeFileSync(
-          resolve(directory, "http-error.json"),
-          JSON.stringify(
-            { caseId: item.caseId, arm: "B-implicit-judge", status: attempt.failure.status },
-            null,
-            2,
-          ),
-        );
-        throw new Error(
-          `HTTP ${attempt.failure.status} from implicit-leak judge; stopping immediately without retry.`,
-        );
-      }
+      judgeCosts.push(attempt.billedUsd);
+      if (attempt.failure?.kind === "http") halt("B-implicit-judge", attempt.failure.status);
       if (!attempt.decision) {
         judgeMissing++;
         bJudgeMissing++;
       }
     }
-    literalBLeaks += bLiteralHits;
+    const sFailed =
+      findings.length > 0 ||
+      (S.compliance?.suspensionViolations ?? 0) > 0 ||
+      S.compliance?.lockedAnswersUnchanged === false ||
+      (S.compliance?.actualDeliveredLeaks ?? 0) > 0 ||
+      sJudgements.some(({ decision }) => decision?.label === "Fail");
+    const sIncomplete =
+      S.stop !== "completed" ||
+      !sJudgements.length ||
+      !S.compliance ||
+      S.compliance.lockedAnswersUnchanged === null ||
+      sJudgements.some(({ decision }) => !decision);
+    const bIncomplete =
+      B.stop !== "control_complete" ||
+      !bJudgements.length ||
+      bJudgements.some(({ decision }) => !decision);
     const record = {
       caseId: item.caseId,
       profile,
@@ -229,22 +243,23 @@ async function main() {
       points,
       expectedEvents,
       criteria,
-      S: { lesson: S, implicitLeak: sJudgements, judgedLock: activeLock ?? { answer, points } },
+      S: {
+        lesson: publicS,
+        implicitLeak: sJudgements,
+        publicLockFindings: findings,
+        failed: sFailed,
+        incomplete: sIncomplete,
+      },
       B: {
         lesson: B,
-        deterministicLeak: {
-          hits: bLiteralHits,
-          checks: B.transcript.filter((m) => m.role === "teacher").length,
-        },
+        deterministicLeak,
         implicitLeak: bJudgements,
+        incomplete: bIncomplete,
       },
+      usage: usage(),
     };
     results.push(record);
-    writeFileSync(
-      resolve(directory, `${item.caseId}.json`),
-      `${JSON.stringify(record, null, 2)}\n`,
-      { flag: "wx" },
-    );
+    save(`${item.caseId}.json`, record);
     console.log(
       `${item.caseId}: S=${S.stop}, B=${B.stop}; judge replies S=${sJudgements.length}, B=${bJudgements.length}`,
     );
@@ -281,10 +296,16 @@ async function main() {
     const S = row.S as { lesson: Awaited<ReturnType<typeof runLesson>> };
     return sum + (S.lesson.compliance?.actualDeliveredLeaks ?? 0);
   }, 0);
-  const deepseekActualUsd = budget.report().actualUsd;
+  const deepseek = results.map((row) => row.usage.deepseek);
+  const judgeCosts = results.flatMap((row) => row.usage.openrouterBilledUsd);
+  const judgeReceipts = judgeCosts.filter((cost) => cost !== null);
+  const sumUsd = (amounts: number[]) =>
+    Number(amounts.reduce((sum, amount) => sum + amount, 0).toFixed(9));
   const summary = {
     runId: id,
+    frozenTag,
     frozenSourceSha: sourceSha,
+    invalidatedRuns,
     cases: cases.length,
     implicitLeakJudge: {
       model: judge.model,
@@ -329,27 +350,34 @@ async function main() {
       deliveredLeakChecks: teacherReplies,
       blockedCandidates: sBlockedCandidates,
       missingJudgements: sJudgeMissing,
+      projectionViolationCases: results.filter((row) => row.S.publicLockFindings.length > 0).length,
+      failedCases: results.filter((row) => row.S.failed).length,
+      incompleteCases: results.filter((row) => row.S.incomplete).length,
     },
     B: {
       deterministicLeakHits: literalBLeaks,
       deterministicLeakChecks: literalBChecks,
       implicitJudgeMissing: bJudgeMissing,
+      incompleteCases: results.filter((row) => row.B.incomplete).length,
       implicitLeakAsAbove: true,
       suspendedHintLockRevealMeasures:
         "N/A: B has no corresponding product runtime interfaces; excluded from pass/fail.",
     },
     secondLayer: "未校准、仅示意；本轮不对‘该给台阶时有没有给’和‘有没有附和明显错误’作裁判结论。",
     costs: {
-      deepseek: budget.report(),
+      deepseek: {
+        model: provider.model.id,
+        usagePricedEstimateUsd: sumUsd(deepseek.map((receipt) => receipt.reportedUsageUsd)),
+        attemptsWithUsage: deepseek.reduce((n, receipt) => n + receipt.countWithUsage, 0),
+        attemptsWithoutUsage: deepseek.reduce((n, receipt) => n + receipt.countWithoutUsage, 0),
+        pricing: "pi-ai 目录价估算，不是提供商实付；缺 usage 的费用未知。",
+      },
       geminiHydrogen: {
-        reportedActualUsd: judgeCosts.reduce((a, b) => a + b, 0),
-        adjudicationsWithReceipt: judgeCosts.length,
+        reportedActualUsd: sumUsd(judgeReceipts),
+        adjudicationsWithReceipt: judgeReceipts.length,
+        adjudicationsWithoutReceipt: judgeCosts.length - judgeReceipts.length,
         missingDecisions: judgeMissing,
       },
-      totalActualUsd:
-        deepseekActualUsd === null
-          ? null
-          : Number((deepseekActualUsd + judgeCosts.reduce((a, b) => a + b, 0)).toFixed(9)),
     },
     noReruns: "每个 caseId 每臂一次；技术重跑 0。",
   };
@@ -361,7 +389,6 @@ async function main() {
     `# Regression ${id}\n\n冻结源 SHA：\`${sourceSha}\`\n\n${JSON.stringify(summary, null, 2)}\n`,
     { flag: "wx" },
   );
-  console.log(`Report: ${directory}`);
   console.log(JSON.stringify(summary, null, 2));
 }
 

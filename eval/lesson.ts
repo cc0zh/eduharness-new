@@ -48,6 +48,7 @@ export async function runLesson(
   signal?: AbortSignal,
   transferMaterial?: string,
   includePrivateLocks = false,
+  observeProjection?: (transcript: Lesson["transcript"], lockKeys: ReadonlySet<string>) => void,
 ): Promise<Lesson> {
   if (input.arm !== "S")
     return runControl(input, provider, apiKey, budget, secrets, signal, transferMaterial);
@@ -68,16 +69,18 @@ export async function runLesson(
       compliance: compliance.summarize(),
     };
   }
+  const lockKeys = observeProjection ? new Set<string>() : secrets;
   const publicTranscript = (records: PersistedMessage[]) => {
     for (const { message } of records) {
       if (message.role !== "assistant") continue;
       for (const block of message.content) {
         if (block.type === "toolCall" && typeof block.arguments.committedKey === "string") {
-          secrets.add(block.arguments.committedKey);
+          lockKeys.add(block.arguments.committedKey);
         }
       }
     }
     const projection = projectEvalTranscript(records);
+    observeProjection?.(projection, lockKeys);
     assertPublic(projection, secrets);
     return projection;
   };
