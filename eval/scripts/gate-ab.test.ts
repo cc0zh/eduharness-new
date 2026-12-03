@@ -5,9 +5,8 @@ import { expect, it } from "vitest";
 import { activeItemIds } from "../graders/active-rubric.js";
 import type { Judgement, Judgements } from "../graders/anchors.js";
 import { preregistration } from "../preregistration.js";
-import type { TrialResult } from "../provider.js";
 import { TRIAL } from "../trial.js";
-import { pairing, renderGate } from "./gate-ab.js";
+import { pairing, renderGate, type TrialResult } from "./gate-ab.js";
 import { cleanTransferPass } from "./statistics.js";
 
 const no = { status: "false", anchors: {} } as const;

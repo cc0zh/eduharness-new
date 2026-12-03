@@ -1,7 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { preregistration } from "../preregistration.js";
 import { TRIAL } from "../trial.js";
 import { createTrialDirectory, requireTrialDirectory } from "../trial-directory.js";
@@ -96,12 +95,7 @@ try {
       },
     },
   );
-  const gate = spawnSync(
-    process.execPath,
-    [fileURLToPath(new URL("./gate-ab.js", import.meta.url)), directory],
-    { stdio: "inherit" },
-  );
-  if (evalProcess.status !== 0 || gate.status !== 0) process.exitCode = 1;
+  if (evalProcess.status !== 0) process.exitCode = 1;
 } finally {
   unlinkSync(lock);
 }

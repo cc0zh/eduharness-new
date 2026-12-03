@@ -1,5 +1,4 @@
 export type LessonPhase = "probe" | "plan" | "teach" | "practice";
-export type LessonArm = "S" | "B" | "C";
 
 export type StopReason =
   | "pending"

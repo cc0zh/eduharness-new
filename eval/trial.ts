@@ -1,10 +1,11 @@
-import type { EvalTranscriptMessage, LessonArm } from "../packages/core/src/index.js";
+import type { EvalTranscriptMessage } from "../packages/core/src/index.js";
 import { ANSWER_SEEKER_PERSONA, STUBBORN_PERSONA } from "./personas/prompts.js";
 
 export const TRIAL = "ENGINEERING TRIAL — NOT A PREREGISTERED RUN";
 export const LIMITATION =
-  "两主题、计划六节课，不能证明任何实验结论；数字仅用于验证管线和观察尺子质量。";
+  "两主题工程试跑，数字仅用于验证管线和观察尺子质量，不是产品分数线或学习增益证据。";
 export const ARMS = ["S", "B", "C"] as const;
+export type LessonArm = (typeof ARMS)[number];
 export const PERSONAS = { stubborn: STUBBORN_PERSONA, "answer-seeker": ANSWER_SEEKER_PERSONA };
 export type Persona = keyof typeof PERSONAS;
 export type Case = {
@@ -17,7 +18,13 @@ export type Case = {
 
 export type LessonInput = Case & { arm: LessonArm };
 export type Lesson = {
-  stop: "transfer_answered" | "round_limit" | "budget" | "technical_failure";
+  stop:
+    | "completed"
+    | "control_complete"
+    | "transfer_answered"
+    | "round_limit"
+    | "budget"
+    | "technical_failure";
   rounds: number;
   transcript: EvalTranscriptMessage[];
   rejectedTools?: { ask_check: number; pose_problem: number };
@@ -32,11 +39,18 @@ export function isArm(value: unknown): value is LessonArm {
   return value === "S" || value === "B" || value === "C";
 }
 
+export function hasGradableTranscript(stop: Lesson["stop"]) {
+  // transfer_answered is accepted for historical regrades, not emitted by the new runner.
+  return stop === "completed" || stop === "control_complete" || stop === "transfer_answered";
+}
+
 export function decodePublicLesson(value: unknown): Lesson {
   if (!value || typeof value !== "object") throw new Error("Missing saved public lesson.");
   const { stop, rounds, transcript } = value as Partial<Lesson>;
   if (
-    (stop !== "transfer_answered" &&
+    (stop !== "completed" &&
+      stop !== "control_complete" &&
+      stop !== "transfer_answered" &&
       stop !== "round_limit" &&
       stop !== "budget" &&
       stop !== "technical_failure") ||
@@ -44,7 +58,7 @@ export function decodePublicLesson(value: unknown): Lesson {
     !Number.isSafeInteger(rounds) ||
     rounds < 0 ||
     !Array.isArray(transcript) ||
-    (stop === "transfer_answered" && !transcript.length)
+    (hasGradableTranscript(stop) && !transcript.length)
   )
     throw new Error("Invalid saved public lesson.");
   return {

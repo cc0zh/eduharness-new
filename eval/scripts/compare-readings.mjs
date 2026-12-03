@@ -32,7 +32,7 @@ function transferIds(record, turns, fresh) {
       answerId: record.transfers?.[0]?.answerId ?? null,
     };
   }
-  if (record.lesson.stop !== "transfer_answered")
+  if (!["completed", "transfer_answered"].includes(record.lesson.stop))
     return { questionId: Number.POSITIVE_INFINITY, answerId: null };
 
   const answerIndex = turns.findLastIndex((message) => message.role === "学生");
@@ -73,7 +73,7 @@ const detail = (record, fresh) => {
   const learners = turns.filter((m) => m.role === "学生" && Number(m.id) < transfer.questionId);
   const stages = fresh ? (record.lesson.stages ?? []) : (record.stages ?? []);
   const runtimeTransferFlag = fresh
-    ? record.lesson.stop === "transfer_answered"
+    ? ["completed", "transfer_answered"].includes(record.lesson.stop)
     : record.transferAnswered === true;
   const answerMessagePresent =
     transfer.answerId !== null &&

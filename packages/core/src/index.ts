@@ -8,7 +8,6 @@ export * from "./rubric/items.js";
 export * from "./tools.js";
 export type {
   ContentBlock,
-  LessonArm,
   LessonPhase,
   NativeMessage,
   PersistedMessage,

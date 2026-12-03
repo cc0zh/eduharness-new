@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   type HintLevel,
-  type LessonArm,
   type LessonState,
   type NativeMessage,
   type PersistedMessage,
@@ -13,7 +12,6 @@ import {
 import type { MatchKind } from "./answer-leak.js";
 import { transaction } from "./database.js";
 
-export type Arm = LessonArm;
 export type Terminal = "run_end" | "run_aborted" | "run_error" | "awaiting_input";
 export type PendingQuestion = { toolCallId: string; toolName: "ask_check" | "pose_problem" };
 export type LearnerAction = "retry" | "request_hint" | "reveal" | "continue";
@@ -61,7 +59,6 @@ export type RunEvent =
   | { type: "tool_end"; toolCallId: string; toolName: string; isError: boolean };
 
 export interface StoredSession extends SessionRecord {
-  arm: Arm;
   round: number;
   lesson: LessonState;
   pendingToolCallId: string | null;
@@ -99,20 +96,20 @@ function publicMessage(messageId: string, message: NativeMessage, failed?: Reado
 export class SessionStore {
   constructor(readonly database: DatabaseSync) {}
 
-  create(arm: Arm) {
+  create() {
     const sessionId = randomUUID();
     const now = Date.now();
     this.database
       .prepare(`INSERT INTO sessions
-      (session_id, created_at, updated_at, phase, status, arm) VALUES (?, ?, ?, 'probe', 'active', ?)`)
-      .run(sessionId, now, now, arm);
+      (session_id, created_at, updated_at, phase, status) VALUES (?, ?, ?, 'probe', 'active')`)
+      .run(sessionId, now, now);
     return sessionId;
   }
 
   session(sessionId: string): StoredSession | undefined {
     const row = this.database
       .prepare(`SELECT session_id AS sessionId, created_at AS createdAt,
-      updated_at AS updatedAt, phase, status, committed_key AS committedKey, arm, round,
+      updated_at AS updatedAt, phase, status, committed_key AS committedKey, round,
       pending_tool_call_id AS pendingToolCallId, lesson_json AS lessonJson FROM sessions
       WHERE session_id = ?`)
       .get(sessionId);

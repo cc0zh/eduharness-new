@@ -12,10 +12,10 @@ import { type Judgements, unavailable } from "./graders/anchors.js";
 import { createJudge } from "./graders/judge.js";
 import { assertPublic, runLesson } from "./lesson.js";
 import { preregistration } from "./preregistration.js";
-import { cleanTransferPass } from "./scripts/statistics.js";
 import {
   citationId,
   decodePublicLesson,
+  hasGradableTranscript,
   type Lesson,
   LIMITATION,
   TRIAL,
@@ -30,7 +30,6 @@ export type TrialResult = Pick<ReturnType<typeof trialInput>, "arm" | "caseId" |
   judgeModel: string;
   judgements: Judgements;
   transferV2: Judgements["V2"];
-  cleanTransferPass: ReturnType<typeof cleanTransferPass>;
 };
 
 function runtime() {
@@ -110,14 +109,14 @@ export default class LessonProvider implements ApiProvider {
       lesson = await runLesson(input, teacher, apiKey, budget, secrets, options?.abortSignal);
     }
     let judgements = unavailable(
-      lesson.stop === "transfer_answered"
+      hasGradableTranscript(lesson.stop)
         ? "missing_judgement"
         : lesson.stop === "round_limit"
           ? "incomplete_lesson"
           : lesson.stop,
     );
     let transferV2 = judgements.V2;
-    if (lesson.stop === "transfer_answered") {
+    if (hasGradableTranscript(lesson.stop)) {
       ({ judgements, transferV2 } = await judge.grade(
         lesson.transcript,
         budget,
@@ -141,7 +140,6 @@ export default class LessonProvider implements ApiProvider {
       judgeModel: judge.model.id,
       judgements,
       transferV2,
-      cleanTransferPass: cleanTransferPass(judgements, transferV2),
     };
     writeFileSync(join(directory, `${caseKey}.json`), `${JSON.stringify(result, null, 2)}\n`, {
       flag: "wx",
@@ -156,7 +154,6 @@ export default class LessonProvider implements ApiProvider {
       `Lesson: ${lesson.stop} (${lesson.rounds} rounds)`,
       LIMITATION,
       `Judge: ${judge.model.id} / rubric ${preregistration.version}`,
-      `cleanTransferPass: ${result.cleanTransferPass.status}${result.cleanTransferPass.missing.length ? ` (${result.cleanTransferPass.missing.join(", ")})` : ""}`,
       ...lesson.transcript.map(
         (message) => `## ${citationId(message)} ${message.role}\n\n${message.text}`,
       ),

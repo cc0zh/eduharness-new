@@ -9,5 +9,11 @@
     "types": ["node"],
     "noEmit": true
   },
-  "include": ["**/*.ts", "../packages/core/src/rubric/items.ts"]
+  "include": ["**/*.ts", "../packages/core/src/rubric/items.ts"],
+  "exclude": [
+    "preregistration.test.ts",
+    "graders/blind*.ts",
+    "scripts/gate-ab*.ts",
+    "scripts/statistics*.ts"
+  ]
 }

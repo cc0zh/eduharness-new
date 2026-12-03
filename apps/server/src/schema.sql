@@ -7,7 +7,6 @@ CREATE TABLE IF NOT EXISTS sessions (
   updated_at INTEGER NOT NULL,
   phase TEXT NOT NULL CHECK (phase IN ('probe', 'plan', 'teach', 'practice')),
   committed_key TEXT,
-  arm TEXT NOT NULL DEFAULT 'S' CHECK (arm IN ('S', 'B', 'C')),
   round INTEGER NOT NULL DEFAULT 0,
   pending_tool_call_id TEXT,
   lesson_json TEXT NOT NULL DEFAULT '{}',

@@ -148,7 +148,6 @@ const nextPhases: Record<LessonPhase, readonly LessonPhase[]> = {
 export function transitionPhase(
   state: LessonState,
   phase: LessonPhase,
-  practiceEvidence: "passed-check" | "taught-node" = "passed-check",
 ): { state: LessonState; issues: string[] } {
   const issues: string[] = [];
   if (phase === state.phase) return { state, issues };
@@ -161,17 +160,13 @@ export function transitionPhase(
       "Before teach, call plan_init with a non-empty acyclic DAG of unique nodeIds and edges.",
     );
   if (phase === "practice") {
-    const passed = practiceEvidence === "passed-check";
-    const evidence = passed ? state.completedChecks : (state.taughtNodes ?? []);
     if (
       state.phase !== "teach" ||
       state.suspended !== undefined ||
-      !state.plan?.nodes.some((node) => node.core && evidence.includes(node.nodeId))
+      !state.plan?.nodes.some((node) => node.core && state.completedChecks.includes(node.nodeId))
     )
       issues.push(
-        passed
-          ? "Before practice, finish any suspended task and complete an ask_check answer-and-judge loop for at least one core nodeId in teach."
-          : "Before practice, post an ask_check for a core nodeId in teach and wait for the learner's next message.",
+        "Before practice, finish any suspended task and complete an ask_check answer-and-judge loop for at least one core nodeId in teach.",
       );
   }
   return { state: issues.length > 0 ? state : { ...state, phase }, issues };

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { openDatabase } from "./database.js";
+import { SessionStore } from "./session-store.js";
 
 const directories: string[] = [];
 
@@ -13,6 +14,41 @@ afterEach(() => {
 });
 
 describe("SQLite Day 0 schema", () => {
+  it("reopens an experiment database without rewriting sessions, messages or locks", () => {
+    const directory = mkdtempSync(join(tmpdir(), "eduharness-migration-"));
+    directories.push(directory);
+    const filename = join(directory, "legacy.sqlite");
+    const legacy = openDatabase(filename);
+    try {
+      legacy.exec(`ALTER TABLE sessions ADD COLUMN arm TEXT NOT NULL DEFAULT 'S'
+        CHECK (arm IN ('S', 'B', 'C'));
+        INSERT INTO sessions (session_id, created_at, updated_at, phase, status, arm)
+          VALUES ('old-s', 1, 2, 'teach', 'active', 'S'),
+                 ('old-b', 3, 4, 'probe', 'active', 'B'),
+                 ('old-c', 5, 6, 'practice', 'active', 'C');
+        INSERT INTO messages (message_id, session_id, seq, role, native_json, created_at)
+          VALUES ('message', 'old-c', 1, 'user', '{"role":"user","content":"old"}', 6);
+        INSERT INTO question_commitments (session_id, tool_call_id, run_id, awaiting_seq, committed_key)
+          VALUES ('old-s', 'q', 'run', 1, x'00FF');`);
+    } finally {
+      legacy.close();
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      using database = openDatabase(filename);
+      const store = new SessionStore(database);
+      expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(database.prepare("PRAGMA table_info(sessions)").all()).not.toContainEqual(
+        expect.objectContaining({ name: "arm" }),
+      );
+      expect(store.session("old-s")).toMatchObject({ phase: "teach", updatedAt: 2 });
+      expect(store.session("old-b")).toMatchObject({ phase: "probe", updatedAt: 4 });
+      expect(store.session("old-c")).toMatchObject({ phase: "practice", updatedAt: 6 });
+      expect(store.messages("old-c")[0]?.message).toMatchObject({ content: "old" });
+      expect(store.commitment("old-s", "q")?.bytes).toEqual(Uint8Array.of(0, 255));
+      expect(() => database.exec("DELETE FROM question_commitments")).toThrow("immutable");
+      expect(store.session(store.create())?.phase).toBe("probe");
+    }
+  });
   it("preserves commitment bytes when a direct or cascading delete is attempted", () => {
     const database = openDatabase(":memory:");
     try {

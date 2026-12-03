@@ -1,13 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RubricAnswer } from "../index.js";
-import {
-  projectEvalTranscript,
-  projectView,
-  rubricItems,
-  toLlmMessages,
-  validateRubricAnswers,
-} from "../index.js";
-import type { NativeMessage, PersistedMessage, SessionRecord } from "../types.js";
+import { projectEvalTranscript, rubricItems, validateRubricAnswers } from "../index.js";
+import type { NativeMessage, PersistedMessage } from "../types.js";
 
 const assistant = (
   content: Extract<NativeMessage, { role: "assistant" }>["content"],
@@ -49,51 +43,37 @@ function allNo(): Record<string, RubricAnswer> {
 }
 
 describe("projectEvalTranscript", () => {
-  it("adds the C sample suffix only at normal teacher handoffs, without changing native input", () => {
-    const suffix = "\n这是你的推理，下一步由你来判断。";
+  it("keeps an undecorated transcript across tool, normal and aborted handoffs", () => {
+    const final = {
+      ...assistant([{ type: "text", text: "Your turn" }]),
+      stopReason: "stop" as const,
+    };
     const records = [
       record(1, "opening", { role: "user", timestamp: 1, content: "Opening" }),
       record(2, "tool-step", assistant([{ type: "text", text: "Before the tool" }])),
-      record(3, "handoff", {
-        ...assistant([{ type: "text", text: "Your turn" }]),
-        stopReason: "stop",
-      }),
+      record(3, "handoff", final),
       record(4, "response", { role: "user", timestamp: 4, content: "Response" }),
       record(5, "interrupted", {
         ...assistant([{ type: "text", text: "Partial" }]),
         stopReason: "aborted",
       }),
     ];
-    const session: SessionRecord = {
-      sessionId: "s",
-      createdAt: 1,
-      updatedAt: 5,
-      phase: "probe",
-      status: "active",
-      committedKey: null,
-    };
-    const native = records.map(({ message }) => message);
-    const llmBefore = JSON.stringify(toLlmMessages(native));
-    const b = projectView(session, records, "B");
-    const c = projectView(session, records, "C");
-    const teacher = "Before the tool\nYour turn";
-    expect(c.dialogue).toEqual([
-      { role: "user", text: "Opening" },
-      { role: "assistant", text: teacher + suffix },
-      { role: "user", text: "Response" },
-      { role: "assistant", text: "Partial" },
+    const input = structuredClone(records);
+    const transcript = projectEvalTranscript(records);
+    expect(transcript).toEqual([
+      { id: "1", role: "learner", text: "[作答] Opening" },
+      { id: "2", role: "teacher", text: "Before the tool\nYour turn" },
+      { id: "3", role: "learner", text: "[作答] Response" },
+      { id: "4", role: "teacher", text: "Partial" },
     ]);
-    expect(c.xray).toEqual(b.xray);
-    expect(projectView(session, records).dialogue).toEqual(b.dialogue);
-    expect(projectEvalTranscript(records, "C")).toEqual(
-      projectEvalTranscript(records, "B").map((turn) =>
-        turn.text === teacher ? { ...turn, text: turn.text + suffix } : turn,
-      ),
-    );
-    expect(JSON.stringify(toLlmMessages(native))).toBe(llmBefore);
-    expect(llmBefore).not.toContain(suffix.trim());
+    expect(projectEvalTranscript([...records].reverse())).toEqual(transcript);
+    expect(records).toEqual(input);
+    expect(projectEvalTranscript(records.slice(0, 3))).toEqual(transcript.slice(0, 2));
+    expect(JSON.stringify(transcript)).not.toContain("下一步由你来判断");
+    expect(
+      projectEvalTranscript([...records, record(6, "empty-handoff", { ...final, content: [] })]),
+    ).toEqual(transcript);
   });
-
   it("builds numbered alternating learner-first turns usable by the rubric validator", () => {
     const records: PersistedMessage[] = [
       record(3, "learner-answer", {

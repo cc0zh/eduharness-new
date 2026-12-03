@@ -18,11 +18,10 @@ export function createApp(database: DatabaseSync, runtime?: ServerRuntime) {
     .route("/", app)
     .post("/api/sessions", async (context) => {
       const body = await parseObject(context.req.raw, true);
-      const arm = body?.arm === undefined ? "S" : body.arm;
-      if (!body || (arm !== "S" && arm !== "B" && arm !== "C")) {
+      if (!body || Object.keys(body).length !== 0) {
         return context.json({ error: "invalid_session" }, 400);
       }
-      return context.json({ sessionId: store.create(arm) }, 201);
+      return context.json({ sessionId: store.create() }, 201);
     })
     .post("/api/sessions/:id/turns", async (context) => {
       const body = await parseObject(context.req.raw);
@@ -55,14 +54,14 @@ export function createApp(database: DatabaseSync, runtime?: ServerRuntime) {
       const session = store.session(id);
       if (!session) return context.json({ error: "session_not_found" }, 404);
       return context.json(
-        projectView(session, store.messages(id), session.arm, questionProjection(store, session)),
+        projectView(session, store.messages(id), questionProjection(store, session)),
       );
     })
     .get("/api/sessions/:id/eval-transcript", (context) => {
       const id = context.req.param("id");
       const session = store.session(id);
       if (!session) return context.json({ error: "session_not_found" }, 404);
-      return context.json(projectEvalTranscript(store.messages(id), session.arm));
+      return context.json(projectEvalTranscript(store.messages(id)));
     })
     .get("/api/sessions/:id/stream", (context) => {
       const id = context.req.param("id");
