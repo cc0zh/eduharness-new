@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Agent, AgentEvent } from "@earendil-works/pi-agent-core";
 import {
   applyCheckTransition,
@@ -33,9 +33,16 @@ export type Turn =
       answer: string;
       thinking: string;
       confidence: number;
+      submissionId?: string;
     };
 
 type Slot = { messageId: string; seq: number; message: Assistant };
+type ScopedLock = AnswerLock & { seq: number };
+const tailLimit = 256;
+const replacementHints = [
+  "先圈出题目要你找的量或判断，再写下一条已知条件和它的关系。",
+  "先把题目要求换成自己的话，再写出最不确定的一步。",
+];
 
 class ActiveRun {
   readonly id = randomUUID();
@@ -49,7 +56,7 @@ class ActiveRun {
   constructor(
     readonly session: StoredSession,
     private seq: number,
-    readonly locks: readonly AnswerLock[],
+    readonly locks: readonly ScopedLock[],
     readonly hintOnly: boolean,
   ) {}
 
@@ -78,22 +85,44 @@ export class Runs {
   accept(sessionId: string, turn: Turn | undefined) {
     // All writes are synchronous SQLite transactions. There is no await between the
     // liveness check, admission commit, and publication of the new run lock.
-    const existing = this.active.get(sessionId);
-    if (existing) return { code: 409 as const, body: this.activeStatus(existing) };
     if (!turn) return { code: 400 as const, body: { error: "invalid_turn" } };
     const session = this.store.session(sessionId);
     if (!session) return { code: 404 as const, body: { error: "session_not_found" } };
+    // A replay returns its original receipt, even while that run is active or
+    // after grading has closed the question. Legacy clients dedupe identical payloads.
+    const fingerprint =
+      turn.kind === "tool_answer"
+        ? createHash("sha256")
+            .update(JSON.stringify([turn.toolCallId, turn.answer, turn.thinking, turn.confidence]))
+            .digest("hex")
+        : undefined;
+    const submissionId =
+      turn.kind === "tool_answer"
+        ? turn.submissionId
+          ? `client:${turn.submissionId}`
+          : `legacy:${fingerprint}`
+        : undefined;
+    const receipt = submissionId && this.store.answerSubmission(sessionId, submissionId);
+    if (receipt) {
+      if (receipt.fingerprint !== fingerprint)
+        return { code: 409 as const, body: { error: "submission_id_conflict" } };
+      return {
+        code: 202 as const,
+        body: { runId: receipt.runId, acceptedSeq: receipt.acceptedSeq, duplicate: true },
+      };
+    }
+    const existing = this.active.get(sessionId);
+    if (existing) return { code: 409 as const, body: this.activeStatus(existing) };
     if (session.status === "completed")
       return { code: 409 as const, body: { error: "session_completed" } };
     if (!this.runtime) return { code: 503 as const, body: { error: "runtime_not_configured" } };
 
     const { lesson, pendingToolCallId } = session;
-    const available =
-      pendingToolCallId ?? (lesson.retryCheck ? lesson.hint?.toolCallId : undefined);
+    const available = pendingToolCallId;
     const help =
       turn.kind === "help" ||
       (available && isHelpRequest(turn.kind === "message" ? turn.text : turn.answer));
-    const question = pendingToolCallId ? lesson.suspended : lesson.retryCheck;
+    const question = pendingToolCallId ? lesson.suspended : undefined;
     if (
       turn.kind === "message"
         ? !!pendingToolCallId && !help
@@ -105,27 +134,25 @@ export class Runs {
       };
     }
 
-    const lock = this.store.commitment(sessionId, lesson.hint?.toolCallId);
-    if (help && (!question || !available || !lesson.hint || lock?.toolCallId !== available))
+    const commitments = this.store.commitments(sessionId);
+    if (
+      help &&
+      (!question ||
+        !available ||
+        !lesson.hint ||
+        !commitments.some(({ toolCallId }) => toolCallId === available))
+    )
       return { code: 409 as const, body: { error: "no_pending_question" } };
     const revealed = new Set(this.store.reveals(sessionId).map(({ toolCallId }) => toolCallId));
-    const locks = [
-      lock,
-      ...[...revealed]
-        .filter((id) => id !== lock?.toolCallId)
-        .map((id) => this.store.commitment(sessionId, id)),
-    ].flatMap((row) =>
-      row
-        ? [
-            {
-              toolCallId: row.toolCallId,
-              answer: Buffer.from(row.bytes).toString("utf8"),
-              points: JSON.parse(row.pointsJson),
-              revealed: revealed.has(row.toolCallId),
-            },
-          ]
-        : [],
-    );
+    // All committed questions still have their private native history in the
+    // provider transcript. Correctness and question replacement do not declassify them.
+    const locks = commitments.map((row) => ({
+      toolCallId: row.toolCallId,
+      seq: row.seq,
+      answer: Buffer.from(row.bytes).toString("utf8"),
+      points: JSON.parse(row.pointsJson),
+      revealed: revealed.has(row.toolCallId),
+    }));
     const run = new ActiveRun(session, this.store.lastSeq(sessionId), locks, !!help);
     const acceptedSeq = this.store.write(() => {
       const now = Date.now();
@@ -133,13 +160,12 @@ export class Runs {
       session.round += 1;
       if (help && question && available && lesson.hint) {
         const hint = requestHint(lesson.hint);
-        session.lesson = { ...lesson, hint, suspended: question, retryCheck: undefined };
-        session.pendingToolCallId = available;
+        session.lesson = { ...lesson, hint };
       }
       if (!help && turn.kind === "tool_answer" && question) {
         // Only the first answer consumes the provider's outstanding tool call.
         // Later attempts use the same question ID but are ordinary native user messages.
-        if (!lesson.hint?.wrongAttempts) {
+        if (!this.store.hasAnswerResult(sessionId, turn.toolCallId)) {
           this.store.insertMessage(
             this.record(run, {
               role: "toolResult",
@@ -161,14 +187,7 @@ export class Runs {
             run.id,
           );
         }
-        session.lesson = applyCheckTransition(
-          { ...lesson, suspended: question, retryCheck: undefined },
-          {
-            type: "answer",
-            answer: turn.answer,
-          },
-        );
-        session.pendingToolCallId = null;
+        session.lesson = applyCheckTransition(lesson, { type: "answer", answer: turn.answer });
       }
       const record = this.record(run, {
         role: "user",
@@ -180,6 +199,8 @@ export class Runs {
           : {}),
       });
       this.store.insertMessage(record, run.id);
+      if (submissionId && fingerprint)
+        this.store.insertAnswerSubmission(sessionId, submissionId, fingerprint, run.id, record.seq);
       this.store.save(session);
       this.store.insertEvent(sessionId, run.id, run.nextSeq(), { type: "run_start" });
       const nextHint = session.lesson.hint;
@@ -280,23 +301,52 @@ export class Runs {
     const results: PersistedMessage[] = [];
     const originalHint = session.lesson.hint;
     let recordedHint = originalHint;
-    let precedingPublic = "";
+    const history = this.store.messages(sessionId);
+    const tails = new Map<string, { spaced: string; joined: string }>();
+    // Derive per-lock, bounded tails from the durable text that actually shipped.
+    // This works across runs and server restarts without a second transcript owner.
+    const appendPublic = (seq: number, text: string) => {
+      if (!text.trim()) return;
+      for (const lock of run.locks) {
+        if (seq <= lock.seq) continue;
+        const prior = tails.get(lock.toolCallId);
+        tails.set(lock.toolCallId, {
+          spaced: `${prior?.spaced ?? ""}\n${text}`.slice(-tailLimit),
+          joined: `${prior?.joined.trimEnd() ?? ""}${text.trimStart()}`.slice(-tailLimit),
+        });
+      }
+    };
+    for (const { seq, message } of history) {
+      if (message.role === "assistant") appendPublic(seq, assistantText(message));
+    }
+    const acrossBoundary = (
+      earlier: string | undefined,
+      next: string,
+      separator: string,
+      lock: AnswerLock,
+    ) => {
+      if (!earlier?.trim() || !next.trim() || detectAnswerLeak(earlier, lock)) return;
+      return detectAnswerLeak(
+        `${earlier.trimEnd()}${separator}${next.trimStart().slice(0, tailLimit)}`,
+        lock,
+      );
+    };
     const inspect = (message: Assistant) => {
       const candidate = publicCandidate(message);
       const contiguous = assistantText(message);
       if (!candidate.trim()) return [];
       const locks = [...run.locks, ...draftedLocks(message)];
-      return locks.map((lock) => ({
-        lock,
-        match:
+      return locks.map((lock) => {
+        const tail = tails.get(lock.toolCallId);
+        const match =
           detectAnswerLeak(candidate, lock) ??
           (contiguous && contiguous !== candidate
             ? detectAnswerLeak(contiguous, lock)
             : undefined) ??
-          (precedingPublic
-            ? detectAnswerLeak(`${precedingPublic}\n${candidate}`, lock)
-            : undefined),
-      }));
+          acrossBoundary(tail?.spaced, candidate, "\n", lock) ??
+          acrossBoundary(tail?.joined, contiguous || candidate, "", lock);
+        return { lock, match };
+      });
     };
 
     const saveQuestionProgress = () => {
@@ -322,15 +372,7 @@ export class Runs {
           hintLevel: next.level,
           reason: "failed_attempts",
         });
-        if (session.lesson.retryCheck)
-          session.lesson = {
-            ...session.lesson,
-            suspended: session.lesson.retryCheck,
-            retryCheck: undefined,
-          };
       }
-      if (session.lesson.suspended && session.lesson.suspended.answer === undefined)
-        session.pendingToolCallId = next.toolCallId;
     };
 
     const persistTurn = () => {
@@ -356,19 +398,65 @@ export class Runs {
               : "blocked_before_reveal",
         });
       }
-      if (!blocked) precedingPublic += `\n${publicCandidate(message)}`;
-      // Drop the candidate itself, not just its text projection. SSE, X-Ray and
-      // eval all read the same durable, publishable native transcript.
+      // Public text/tool arguments are dropped. Retain only successfully executed
+      // private verdict calls with closed arguments, and their paired results.
+      const grades = new Set(
+        results.flatMap(({ message: result }) =>
+          result.role === "toolResult" && result.toolName === "transition_phase" && !result.isError
+            ? [result.toolCallId]
+            : [],
+        ),
+      );
+      const sanitized = native.content.flatMap((block): Assistant["content"] =>
+        block.type === "toolCall" && grades.has(block.id)
+          ? [
+              {
+                ...block,
+                arguments: {
+                  phase: block.arguments.phase,
+                  checkPassed: block.arguments.checkPassed,
+                },
+              },
+            ]
+          : [],
+      );
+      if (blocked && stopReason !== "aborted" && stopReason !== "error") {
+        for (const text of replacementHints) {
+          const fallback = { ...message, content: [{ type: "text" as const, text }] };
+          if (
+            !inspect(fallback).some(({ match }) => match) &&
+            !draftedLocks(message).some((lock) => detectAnswerLeak(text, lock))
+          ) {
+            sanitized.unshift(...fallback.content);
+            break;
+          }
+        }
+      }
       const record = {
         sessionId,
         messageId,
         seq,
-        message: { ...native, stopReason, content: blocked ? [] : native.content },
+        message: {
+          ...native,
+          stopReason:
+            blocked &&
+            stopReason === "toolUse" &&
+            !sanitized.some(({ type }) => type === "toolCall")
+              ? ("stop" as const)
+              : stopReason,
+          content: blocked ? sanitized : native.content,
+        },
       };
+      appendPublic(seq, assistantText(record.message));
       run.writes.push(() => this.store.insertMessage(record, run.id));
-      if (!blocked && stopReason !== "aborted" && stopReason !== "error") {
-        for (const result of results)
-          run.writes.push(() => this.store.insertMessage(result, run.id));
+      if (stopReason !== "aborted" && stopReason !== "error") {
+        for (const result of results) {
+          if (
+            !blocked ||
+            (result.message.role === "toolResult" && grades.has(result.message.toolCallId))
+          )
+            run.writes.push(() => this.store.insertMessage(result, run.id));
+        }
       }
       run.slot = undefined;
       results.length = 0;
@@ -408,7 +496,7 @@ export class Runs {
           teacher,
           runtime.model,
           ledger.stream,
-          this.store.messages(sessionId).map(({ message }) => message),
+          history.map(({ message }) => message),
           lesson,
           runtime.thinkingLevel,
           runtime.onToolExecuting &&
@@ -480,13 +568,8 @@ export class Runs {
               question = pending;
               if (question) suspendedLesson = wired.lesson();
               else {
-                const updated = wired.lesson();
-                // A graded failed check stays available for the next bound attempt.
-                // If this continuation had already reopened it for a hint, keep that binding.
-                session.lesson =
-                  session.pendingToolCallId && updated.retryCheck
-                    ? { ...updated, suspended: updated.retryCheck, retryCheck: undefined }
-                    : updated;
+                session.lesson = wired.lesson();
+                if (!session.lesson.suspended) session.pendingToolCallId = null;
                 saveQuestionProgress();
               }
             }
@@ -513,6 +596,14 @@ export class Runs {
           stopReason: run.abortRequested ? "aborted" : "error",
         };
         persistTurn();
+      }
+      // Stop/error/no verdict must not consume the learner's question. Only a
+      // completed judgement can close it; an ungraded attempt is not a failure.
+      if (session.lesson.suspended?.answer !== undefined) {
+        session.lesson = {
+          ...session.lesson,
+          suspended: { ...session.lesson.suspended, answer: undefined },
+        };
       }
       if (run.abortRequested || stopReason === "aborted") {
         session.status = "aborted";

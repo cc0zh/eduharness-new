@@ -45,6 +45,7 @@ describe("SQLite Day 0 schema", () => {
         .all()
         .map((row) => row.name);
       expect(tables).toEqual([
+        "answer_submissions",
         "compactions",
         "messages",
         "model_requests",

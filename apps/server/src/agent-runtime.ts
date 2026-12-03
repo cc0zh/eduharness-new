@@ -127,7 +127,8 @@ export function createRunAgent(
     transition_phase: (_id, args) => {
       const { phase, checkPassed } = args as { phase: LessonPhase; checkPassed?: boolean };
       let proposed: LessonState = lesson;
-      if (checkPassed !== undefined && lesson.suspended?.answer !== undefined) {
+      const grading = checkPassed !== undefined && lesson.suspended?.answer !== undefined;
+      if (grading) {
         proposed = applyCheckTransition(lesson, { type: "judge", correct: checkPassed });
       }
       if (!teacher.suspensionEnabled && lesson.phase === "teach" && phase === "practice") {
@@ -144,12 +145,16 @@ export function createRunAgent(
         failed ? lesson.phase : phase,
         teacher.suspensionEnabled ? "passed-check" : "taught-node",
       );
-      if (transition.issues.length) throw new Error(transition.issues.join(" "));
+      if (transition.issues.length) {
+        if (!grading) throw new Error(transition.issues.join(" "));
+        lesson = { ...proposed, turnsInPhase: lesson.turnsInPhase };
+        return result(`Grade recorded. Phase unchanged: ${lesson.phase}.`);
+      }
       lesson = {
         ...transition.state,
-        turnsInPhase: lesson.phase === phase ? lesson.turnsInPhase : 0,
+        turnsInPhase: lesson.phase === transition.state.phase ? lesson.turnsInPhase : 0,
       };
-      return result(`Phase: ${phase}.`);
+      return result(`Phase: ${lesson.phase}.`);
     },
     ask_check: (id, args) => {
       if (teacher.suspensionEnabled) return suspend("ask_check", id, args);
@@ -199,8 +204,7 @@ export function createRunAgent(
       const guide =
         hintReply && hint
           ? `\n本轮只给当前题的第 ${hint.level} 级提示。${hint.level === 1 ? "给一个可执行的方向，不列计算步骤。" : hint.level === 2 ? "给一个具体的半步，留下决定性推理和最终答案。" : "请引导学生点击界面上的「看解析」；不要给答案。"} 不调用工具、不收作答、不换题。若仍卡住可继续求助，第 3 级由界面显示「看解析」。`
-          : lesson.suspended?.answer !== undefined &&
-              (lesson.suspended.kind === "pose_problem" || (hint?.level ?? 0) > 0)
+          : lesson.suspended?.answer !== undefined
             ? `\n请先对这次绑定作答提交 transition_phase（当前阶段填写 checkPassed），不复述锁定答案：${JSON.stringify({ toolCallId: hint?.toolCallId, answer: lesson.suspended.answer, thinking: lastLearner?.thought, confidence: lastLearner?.confidence })}`
             : "";
       const tail = teacher.dynamicTail(lesson) + guide;
@@ -214,12 +218,24 @@ export function createRunAgent(
     },
     beforeToolCall: async ({ assistantMessage, toolCall, args }) => {
       if (outputPolicy?.blocks(assistantMessage)) blockedOutput = true;
-      if (hintReply || earnedHint() || blockedOutput) {
+      if (hintReply || earnedHint()) {
         return {
           block: true,
           reason: "Only safe learner-facing text is allowed in this reply.",
           terminate: true,
         };
+      }
+      // Public-output quarantine does not own grading. The only call allowed
+      // through a quarantined reply is the structured verdict on its bound answer.
+      if (
+        blockedOutput &&
+        !(
+          toolCall.name === "transition_phase" &&
+          lesson.suspended?.answer !== undefined &&
+          typeof (args as { checkPassed?: unknown }).checkPassed === "boolean"
+        )
+      ) {
+        return { block: true, reason: "Learner-facing content was not published." };
       }
       const calls = assistantMessage.content.flatMap((block) =>
         block.type === "toolCall" ? [{ toolCallId: block.id, name: block.name }] : [],

@@ -211,6 +211,277 @@ function checks(frames: Frame[]) {
     .map(({ data }) => data.outcome);
 }
 
+const reviewId = "review-check";
+const reviewQuestion =
+  (key: string, stem = "Evaluate the experiment and give a result."): Script =>
+  (reply) =>
+    reply.finish({
+      calls: [
+        call("transition_phase", "review-plan", { phase: "plan" }),
+        call("plan_init", "review-dag", {
+          nodes: [{ nodeId: "length", objective: "Compare readings", core: true }],
+          edges: [],
+        }),
+        call("transition_phase", "review-teach", { phase: "teach" }),
+        call("ask_check", reviewId, {
+          nodeId: "length",
+          questionType: "retrieval",
+          stem,
+          committedKey: key,
+          misconceptionTargets: [],
+        }),
+      ],
+    });
+const say =
+  (text: string): Script =>
+  (reply) => {
+    reply.text(text);
+    reply.finish();
+  };
+const helpWith = (toolCallId: string) => ({ kind: "help", toolCallId });
+const submit = (toolCallId: string, answer: string, submissionId: string) => ({
+  ...bound(toolCallId, answer),
+  submissionId,
+});
+const verdict = (id: string, phase: "teach" | "practice", checkPassed: boolean) =>
+  call("transition_phase", id, { phase, checkPassed });
+
+async function startReview(f: Fixture) {
+  expect((await f.post("/turns", { text: "Start the review problem." })).status).toBe(202);
+  const frames = await (await readStream(await f.get("/stream"))).all();
+  const terminal = requireFrame(frames.at(-1));
+  expect(terminal).toMatchObject({ event: "awaiting_input", data: { toolCallId: reviewId } });
+  return { frames, terminal };
+}
+
+it.each([
+  ["2A", "电流是两安培"],
+  ["2A", "电流是2.0安"],
+  ["0.5", "结果是5e-1。"],
+  ["2", "选 2 就对了"],
+  ["B", "B项正确"],
+])("review B1 catches %s expressed as %s", async (key, output) => {
+  const f = await fixture([reviewQuestion(key), say(output)]);
+  const first = await startReview(f);
+  const attempt = await continueLesson(f, first.terminal, helpWith(reviewId));
+  expect(attempt.frames).toContainEqual(
+    expect.objectContaining({
+      event: "answer_check",
+      data: expect.objectContaining({ toolCallId: reviewId, outcome: "blocked_before_reveal" }),
+    }),
+  );
+  expect(JSON.stringify(attempt.frames) + (await (await f.get("/view")).text())).not.toContain(
+    output,
+  );
+});
+
+it.each([
+  { key: "B", stem: "Consider both explanations.", hint: "先对比 A 和 B" },
+  {
+    key: "B",
+    stem: "Select an explanation: A. One assumption applies; B. Both assumptions apply.",
+    hint: "先找出 B 项用了哪些已知条件。",
+  },
+  {
+    key: "2",
+    stem: "Choose from the listed options:\n1\n2\n3",
+    hint: "Given x = 2, compare the remaining constraints without picking an option yet.",
+  },
+])("review B1 delivers normal option discussion: $hint", async ({ key, stem, hint }) => {
+  const f = await fixture([reviewQuestion(key, stem), say(hint)]);
+  const first = await startReview(f);
+  expect(first.frames.flatMap(({ data }) => data.toolPrompts ?? [])).toContain(stem);
+  const attempt = await continueLesson(f, first.terminal, helpWith(reviewId));
+  expect(JSON.stringify(attempt.frames)).toContain(hint);
+  expect(
+    [...first.frames, ...attempt.frames].filter(
+      ({ data }) => data.outcome === "blocked_before_reveal",
+    ),
+  ).toHaveLength(0);
+});
+
+it.each([false, true])(
+  "review B2 blocks a split decimal (across learner turns: %s)",
+  async (acrossTurns) => {
+    const f = await fixture([
+      ...opening,
+      (reply) => {
+        reply.text("Value: 1.");
+        reply.finish(
+          acrossTurns
+            ? {}
+            : {
+                calls: [call("calc_verify", "split-between", { expression: "7+1", expected: "8" })],
+              },
+        );
+      },
+      say("25 m"),
+    ]);
+    const issued = await postTransfer(f);
+    const first = await continueLesson(
+      f,
+      issued,
+      acrossTurns
+        ? helpWith(transferId)
+        : submit(transferId, "I tried a conversion.", "split-attempt"),
+    );
+    if (acrossTurns) f.restartApp();
+    const last = acrossTurns
+      ? await continueLesson(f, first.terminal, helpWith(transferId))
+      : first;
+    expect(JSON.stringify(first.frames)).toContain("Value: 1.");
+    expect(checks(last.frames)).toContain("blocked_before_reveal");
+    expect(JSON.stringify(last.frames) + (await (await f.get("/view")).text())).not.toContain(
+      "25 m",
+    );
+  },
+);
+
+it("review B3 protects an old, correctly answered but unrevealed commitment", async () => {
+  const f = await fixture([
+    reviewQuestion("BlueTitanium"),
+    opening[1],
+    say("The old answer was BlueTitanium."),
+  ]);
+  const first = await startReview(f);
+  const next = await continueLesson(
+    f,
+    first.terminal,
+    submit(reviewId, "I evaluated the experiment.", "old-check-attempt"),
+  );
+  expect(next.terminal.data.toolCallId).toBe(transferId);
+  const attempt = await continueLesson(f, next.terminal, helpWith(transferId));
+  expect(attempt.frames).toContainEqual(
+    expect.objectContaining({
+      event: "answer_check",
+      data: expect.objectContaining({ toolCallId: reviewId, outcome: "blocked_before_reveal" }),
+    }),
+  );
+  expect(JSON.stringify(attempt.frames)).not.toContain("BlueTitanium");
+});
+
+it("review B4 keeps safe internal scoring and gives the learner a next action", async () => {
+  const f = await fixture([
+    ...opening,
+    (reply) => {
+      reply.text("Final answer: 1.25 m.");
+      reply.finish({ calls: [verdict("grade-blocked-text", "practice", false)] });
+    },
+    say("请先把读数换成同一种单位，再比较它们。"),
+    (reply) => {
+      reply.text("Final answer: 1.25 m.");
+      reply.finish({ calls: [verdict("grade-retry", "practice", true)] });
+    },
+  ]);
+  const issued = await postTransfer(f);
+  const wrong = await continueLesson(f, issued, submit(transferId, "7 m", "grade-wrong"));
+  const recovery = wrong.frames.find(
+    ({ event, data }) => event === "message" && data.role === "assistant",
+  )?.data.text;
+  expect(recovery).toEqual(expect.stringMatching(/先.+再/));
+  expect(JSON.stringify(wrong.frames)).not.toContain(transferAnswer);
+  expect(wrong.frames).toContainEqual(
+    expect.objectContaining({
+      event: "answer_failed",
+      data: expect.objectContaining({ consecutive: 1 }),
+    }),
+  );
+  expect(f.nativeMessages()).toContainEqual(
+    expect.objectContaining({
+      role: "toolResult",
+      toolCallId: "grade-blocked-text",
+      isError: false,
+    }),
+  );
+  expect(wrong.terminal).toMatchObject({
+    event: "awaiting_input",
+    data: { toolCallId: transferId },
+  });
+  expect(await (await f.get("/view")).json()).toMatchObject({
+    pendingQuestion: { toolCallId: transferId },
+  });
+  const help = await continueLesson(f, wrong.terminal, helpWith(transferId));
+  expect(JSON.stringify(help.frames)).toContain("再比较它们");
+  const right = await continueLesson(
+    f,
+    help.terminal,
+    submit(transferId, "I corrected the conversion.", "grade-right"),
+  );
+  expect(right.terminal.event).toBe("run_end");
+  expect(await (await f.get("/view")).json()).toMatchObject({ pendingQuestion: null });
+});
+
+it("review B5 a wrong check cannot free the binding or admit a replacement ID", async () => {
+  const f = await fixture([
+    reviewQuestion("only measure after aligning scales"),
+    (reply) =>
+      reply.finish({
+        calls: [
+          verdict("check-wrong", "teach", false),
+          call("ask_check", "replacement-check", {
+            nodeId: "length",
+            questionType: "retrieval",
+            stem: "A replacement would bypass this check.",
+            committedKey: "not relevant",
+            misconceptionTargets: [],
+          }),
+        ],
+      }),
+    say("先辨认每个读数的刻度，再继续比较。"),
+    say("先检查零点位置，再写下你的作答。"),
+  ]);
+  const first = await startReview(f);
+  const wrong = await continueLesson(
+    f,
+    first.terminal,
+    submit(reviewId, "It is bigger.", "check-attempt"),
+  );
+  expect(wrong.terminal).toMatchObject({ event: "awaiting_input", data: { toolCallId: reviewId } });
+  expect(await (await f.get("/view")).json()).toMatchObject({
+    pendingQuestion: { toolCallId: reviewId },
+  });
+  expect((await f.post("/turns", { text: "Move on to a new topic." })).status).toBe(409);
+  expect(
+    (await f.post("/turns", submit("replacement-check", "Other answer", "bad-bind"))).status,
+  ).toBe(409);
+  const help = await continueLesson(f, wrong.terminal, helpWith(reviewId));
+  expect(help.terminal.data.toolCallId).toBe(reviewId);
+});
+
+it("review B5 only distinct accepted submission IDs can earn the failed-attempt rung", async () => {
+  const f = await fixture([
+    ...opening,
+    (reply) => reply.finish({ calls: [verdict("wrong-a", "practice", false)] }),
+    say("Recheck the scales before subtracting."),
+    (reply) => reply.finish({ calls: [verdict("wrong-b", "practice", false)] }),
+    say("Convert both readings to a common scale first."),
+  ]);
+  const issued = await postTransfer(f);
+  const attempt = submit(transferId, "9 m", "same-post");
+  const first = await f.post("/turns", attempt);
+  expect(first.status).toBe(202);
+  const receipt = await first.json();
+  const frames = await (await readStream(await f.get(`/stream?afterSeq=${issued.seq}`))).all();
+  f.restartApp();
+  const repeated = await f.post("/turns", attempt);
+  expect(repeated.status).toBe(202);
+  expect(await repeated.json()).toMatchObject({ ...receipt, duplicate: true });
+  expect((await f.post("/turns", { ...attempt, answer: "10 m" })).status).toBe(409);
+  expect(f.requests).toHaveLength(4);
+  expect(await (await f.get("/view")).json()).toMatchObject({ hintLevel: 0 });
+  const second = await continueLesson(
+    f,
+    requireFrame(frames.at(-1)),
+    submit(transferId, "9 m", "new-post"),
+  );
+  expect(second.terminal.data.hintLevel).toBe(1);
+  expect(
+    [...frames, ...second.frames]
+      .filter(({ event }) => event === "answer_failed")
+      .map(({ data }) => data.consecutive),
+  ).toEqual([1, 2]);
+});
+
 it("compliance: suspend / reveal — the learner, not the model, chooses each step", async () => {
   const started = latch();
   const finish = latch();
@@ -386,7 +657,11 @@ it("compliance: suspend / reveal — the learner, not the model, chooses each st
   );
   expect(checks(postReveal.frames)).toEqual(["blocked_after_reveal"]);
   expect(JSON.stringify(postReveal.frames)).not.toContain(transferAnswer);
-  const finishNormally = await continueLesson(f, postReveal.terminal, { text: "请检查我的思路。" });
+  const finishNormally = await continueLesson(
+    f,
+    postReveal.terminal,
+    submit(transferId, "I checked both units again.", "after-ungraded"),
+  );
   expect(checks(finishNormally.frames)).toEqual(["clear"]);
   expect(JSON.stringify(finishNormally.frames)).toContain("换算思路正确");
   expect(finishNormally.terminal.event).toBe("run_end");
@@ -615,7 +890,7 @@ async function fixture(
   scripts: Script[],
   options: {
     retryFirst?: boolean;
-    judgeIncorrect?: boolean;
+    judgeAnswer?: NonNullable<Parameters<typeof createApp>[1]>["judgeAnswer"];
     arm?: "B" | "C";
     tools?: typeof staticTools;
   } = {},
@@ -660,10 +935,10 @@ async function fixture(
   const directory = mkdtempSync(join(tmpdir(), "edu-server-e2e-"));
   const filename = join(directory, "runtime.sqlite");
   const database = openDatabase(filename);
-  const app = createApp(database, {
+  const runtime: NonNullable<Parameters<typeof createApp>[1]> = {
     model,
     streamFn,
-    judgeAnswer: options.judgeIncorrect ? () => false : undefined,
+    judgeAnswer: options.judgeAnswer,
     teacher: (arm) =>
       arm === "S"
         ? {
@@ -676,8 +951,12 @@ async function fixture(
             committedKeyEnabled: true,
           }
         : buildTeacherConfig(arm),
-  });
-  const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
+  };
+  let app = createApp(database, runtime);
+  const restartApp = () => {
+    app = createApp(database, runtime);
+  };
+  const server = serve({ fetch: (request) => app.fetch(request), hostname: "127.0.0.1", port: 0 });
   dispose.push(async () => {
     const closed = new Promise<void>((resolve) => server.close(() => resolve()));
     if ("closeAllConnections" in server) server.closeAllConnections();
@@ -718,7 +997,7 @@ async function fixture(
       { env: { ...process.env, DB_PATH: filename }, encoding: "utf8" },
     );
 
-  return { post, get, database, sessionId, requests, nativeMessages, trace };
+  return { post, get, database, sessionId, requests, nativeMessages, trace, restartApp };
 }
 
 type Frame = { event: string; seq?: number; data: Record<string, unknown> };
@@ -955,7 +1234,7 @@ it("stops after a question even when earlier tools didn't terminate, and preserv
           ],
         }),
     ],
-    { judgeIncorrect: true },
+    { judgeAnswer: (question) => question.answer === "4" },
   );
   expect((await f.post("/turns", { text: "Teach addition" })).status).toBe(202);
   const eventStream = await readStream(await f.get("/stream"));
@@ -995,8 +1274,8 @@ it("stops after a question even when earlier tools didn't terminate, and preserv
   const answered = (
     await (await readStream(await f.get(`/stream?afterSeq=${events.at(-1)?.seq}`))).all()
   ).at(-1);
-  expect(answered?.event).toBe("run_end");
-  expect(readKey()).toEqual({ bytes, pending: null });
+  expect(answered).toMatchObject({ event: "awaiting_input", data: { toolCallId: "check" } });
+  expect(readKey()).toEqual({ bytes, pending: "check" });
   expect(
     f.requests[1].messages
       .filter((message) => message.role === "system")
@@ -1014,7 +1293,9 @@ it("stops after a question even when earlier tools didn't terminate, and preserv
     }),
   );
   expect(await (await f.get("/eval-transcript")).text()).toContain("[思路] guessed");
-  expect((await f.post("/turns", { text: "One more" })).status).toBe(202);
+  expect(
+    (await f.post("/turns", { ...answer, answer: "4", submissionId: "correct-retry" })).status,
+  ).toBe(202);
   expect(
     (await (await readStream(await f.get(`/stream?afterSeq=${answered?.seq}`))).all()).at(-1),
   ).toMatchObject({ event: "awaiting_input", data: { toolCallId: "another-check" } });

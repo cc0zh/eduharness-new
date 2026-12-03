@@ -16,6 +16,13 @@ import { transaction } from "./database.js";
 export type Arm = LessonArm;
 export type Terminal = "run_end" | "run_aborted" | "run_error" | "awaiting_input";
 export type PendingQuestion = { toolCallId: string; toolName: "ask_check" | "pose_problem" };
+type StoredCommitment = {
+  toolCallId: string;
+  runId: string;
+  seq: number;
+  bytes: Uint8Array;
+  pointsJson: string;
+};
 
 export type RunEvent =
   | { type: "run_start" | "run_end" | "run_aborted" }
@@ -221,8 +228,45 @@ export class SessionStore {
       committed_key AS bytes, answer_points_json AS pointsJson FROM question_commitments
       WHERE session_id = ? ${toolCallId === undefined ? "ORDER BY awaiting_seq DESC LIMIT 1" : "AND tool_call_id = ?"}`)
       .get(...(toolCallId === undefined ? [sessionId] : [sessionId, toolCallId])) as
-      | { toolCallId: string; runId: string; seq: number; bytes: Uint8Array; pointsJson: string }
+      | StoredCommitment
       | undefined;
+  }
+
+  commitments(sessionId: string) {
+    return this.database
+      .prepare(`SELECT tool_call_id AS toolCallId, run_id AS runId, awaiting_seq AS seq,
+      committed_key AS bytes, answer_points_json AS pointsJson FROM question_commitments
+      WHERE session_id = ? ORDER BY awaiting_seq`)
+      .all(sessionId) as unknown as StoredCommitment[];
+  }
+
+  answerSubmission(sessionId: string, submissionId: string) {
+    return this.database
+      .prepare(`SELECT run_id AS runId, accepted_seq AS acceptedSeq, fingerprint
+      FROM answer_submissions WHERE session_id = ? AND submission_id = ?`)
+      .get(sessionId, submissionId) as
+      | { runId: string; acceptedSeq: number; fingerprint: string }
+      | undefined;
+  }
+
+  insertAnswerSubmission(
+    sessionId: string,
+    submissionId: string,
+    fingerprint: string,
+    runId: string,
+    seq: number,
+  ) {
+    this.database
+      .prepare(`INSERT INTO answer_submissions
+      (session_id, submission_id, fingerprint, run_id, accepted_seq) VALUES (?, ?, ?, ?, ?)`)
+      .run(sessionId, submissionId, fingerprint, runId, seq);
+  }
+
+  hasAnswerResult(sessionId: string, toolCallId: string): boolean {
+    return !!this.database
+      .prepare(`SELECT 1 FROM messages WHERE session_id = ? AND role = 'toolResult'
+      AND json_extract(native_json, '$.toolCallId') = ? AND json_extract(native_json, '$.isError') = 0 LIMIT 1`)
+      .get(sessionId, toolCallId);
   }
 
   commitmentMetadata(sessionId: string, toolCallId?: string) {

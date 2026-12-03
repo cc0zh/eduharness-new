@@ -35,8 +35,6 @@ export interface LessonState {
   readonly taughtNodes?: readonly string[];
   readonly suspended?: SuspendedQuestion;
   readonly hint?: HintState;
-  /** A failed check can be retried by ID without changing the existing check/phase handoff. */
-  readonly retryCheck?: SuspendedQuestion;
   readonly committedKey: string | null;
 }
 
@@ -76,8 +74,7 @@ export function describeCheckTransition(state: LessonState, event: CheckEvent): 
 export function applyCheckTransition(state: LessonState, event: CheckEvent): LessonState {
   const keepCommitted = <T extends LessonState>(next: T): T =>
     state.committedKey === null ? next : { ...next, committedKey: state.committedKey };
-  if (event.type === "locked")
-    return { ...state, hint: startHints(event.toolCallId), retryCheck: undefined };
+  if (event.type === "locked") return { ...state, hint: startHints(event.toolCallId) };
   if (event.type === "ask_check") {
     if (
       state.suspended ||
@@ -134,8 +131,7 @@ export function applyCheckTransition(state: LessonState, event: CheckEvent): Les
   const retry = { ...state.suspended, answer: undefined };
   const next = {
     ...state,
-    suspended: !event.correct && state.hint && retry.kind === "pose_problem" ? retry : undefined,
-    retryCheck: !event.correct && state.hint && retry.kind === "ask_check" ? retry : undefined,
+    suspended: !event.correct ? retry : undefined,
     hint: !event.correct && state.hint ? recordWrongAttempt(state.hint) : state.hint,
     completedChecks:
       event.correct &&

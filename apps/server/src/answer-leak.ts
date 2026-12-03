@@ -12,7 +12,7 @@ export type AnswerLock = {
 export type MatchKind = "exact" | "normalized" | "quantity";
 
 const assertion =
-  /(?:因此|所以|最终(?:答案|结果)?|正确答案|答案|结果|解得|等于|the (?:final )?(?:answer|result)(?: is)?|(?:the )?(?:answer|result) is|equals|=)\s*[:：是为]?\s*/giu;
+  /(?:因此|所以|最终(?:答案|结果)?|正确(?:答案|选项)|答案|结果|解得|等于|\b(?:the )?(?:final )?(?:answer|result)\s+(?:is|was)\b|\b(?:answer|result)\s*:|\bequals\b|=)\s*[:是为]?\s*/giu;
 const normalize = (text: string) => text.normalize("NFKC").toLowerCase().replaceAll("−", "-");
 const compact = (text: string) => normalize(text).replace(/[^\p{L}\p{N}]/gu, "");
 
@@ -51,22 +51,92 @@ const units: Readonly<Record<string, readonly [string, bigint]>> = {
   分钟: ["time", 60000n],
   h: ["time", 3600000n],
   小时: ["time", 3600000n],
+  ma: ["current", 1n],
+  毫安培: ["current", 1n],
+  毫安: ["current", 1n],
+  a: ["current", 1000n],
+  amp: ["current", 1000n],
+  amps: ["current", 1000n],
+  ampere: ["current", 1000n],
+  amperes: ["current", 1000n],
+  安培: ["current", 1000n],
+  安: ["current", 1000n],
 };
-const number = String.raw`[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+)?(?:\s*\/\s*\d+)?`;
+const hanDigits = "零〇一二两三四五六七八九";
+const hanInteger = `[${hanDigits}十百千万亿]+`;
+const arabic = String.raw`[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:\s*\/\s*\d+)?`;
+const han = `[正负+-]?${hanInteger}(?:点[${hanDigits}]+)?`;
+const number = `(?:${arabic}|${han})`;
 const unit = [...Object.keys(units).sort((a, b) => b.length - a.length), "%"].join("|");
-const quantity = new RegExp(`(?<![\\d.,/])(${number})\\s*(${unit})(?![a-z\\d])`, "gu");
+const quantity = new RegExp(
+  `(?<![a-z\\d.,/+\\-${hanDigits}十百千万亿点正负])(${number})\\s*(${unit})(?![a-z\\d])`,
+  "gu",
+);
 const whole = new RegExp(`^(${number})\\s*(${unit})?$`, "u");
-const leading = new RegExp(`^(${number})(?![\\d/a-z]|[.,]\\d)`, "u");
+const leading = new RegExp(`^(${number})(?![\\d/a-z${hanDigits}十百千万亿点]|[.,]\\d)`, "u");
+const leadingUnit = new RegExp(`^\\s*(${unit})(?![a-z\\d])`, "u");
+const hanValue = Object.fromEntries(
+  [...hanDigits].map((char, index) => [char, [0, 0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9][index]]),
+);
+const placeValue: Readonly<Record<string, bigint>> = {
+  十: 10n,
+  百: 100n,
+  千: 1000n,
+  万: 10000n,
+  亿: 100000000n,
+};
+
+function chineseInteger(input: string): bigint {
+  if ([...input].every((char) => char in hanValue))
+    return BigInt([...input].map((char) => hanValue[char]).join(""));
+  for (const scale of ["亿", "万"]) {
+    const index = input.indexOf(scale);
+    if (index >= 0)
+      return (
+        chineseInteger(input.slice(0, index)) * placeValue[scale] +
+        chineseInteger(input.slice(index + 1))
+      );
+  }
+  let total = 0n;
+  let digit: bigint | undefined;
+  for (const char of input) {
+    if (char in hanValue) digit = BigInt(hanValue[char]);
+    else {
+      total += (digit ?? 1n) * placeValue[char];
+      digit = undefined;
+    }
+  }
+  return total + (digit ?? 0n);
+}
 
 function value(numberText: string, suffix?: string) {
-  if (!/\d/.test(numberText) || numberText.length > 64) return;
-  const [raw, divisor = "1"] = numberText.replace(/[,\s+]/gu, "").split("/");
-  const [integer, fraction = ""] = raw.split(".");
+  if (numberText.length > 64) return;
+  const sign = /^[-负]/u.test(numberText) ? -1n : 1n;
+  const unsigned = numberText.replace(/^[-+正负]/u, "").replace(/[,\s]/gu, "");
   const [dimension, factor] = suffix && suffix !== "%" ? units[suffix] : ["scalar", 1n];
-  const denominator =
-    10n ** BigInt(fraction.length) * BigInt(divisor) * (suffix === "%" ? 100n : 1n);
-  if (denominator !== 0n)
-    return { dimension, denominator, numerator: BigInt(`${integer}${fraction}`) * factor };
+  let numerator: bigint;
+  let denominator: bigint;
+  if (/^\d|^\./u.test(unsigned)) {
+    const [raw, divisor = "1"] = unsigned.split("/");
+    const [coefficient, exponent = "0"] = raw.split("e");
+    const power = Number(exponent);
+    if (!Number.isSafeInteger(power) || Math.abs(power) > 100) return;
+    const [integer, fraction = ""] = coefficient.split(".");
+    numerator = BigInt(`${integer}${fraction}`) * 10n ** BigInt(Math.max(0, power));
+    denominator = BigInt(divisor) * 10n ** BigInt(fraction.length + Math.max(0, -power));
+  } else {
+    const [integer, fraction = ""] = unsigned.split("点");
+    denominator = 10n ** BigInt(fraction.length);
+    numerator =
+      chineseInteger(integer) * denominator +
+      BigInt([...fraction].map((char) => hanValue[char]).join("") || "0");
+  }
+  if (denominator === 0n) return;
+  return {
+    dimension,
+    denominator: denominator * (suffix === "%" ? 100n : 1n),
+    numerator: sign * numerator * factor,
+  };
 }
 
 function numeric(text: string) {
@@ -78,13 +148,72 @@ function clauses(text: string) {
   return [text, ...sentenceBounds(text).map(({ start, end }) => text.slice(start, end))];
 }
 
+const given = /(?:已知|给定|假设|设定|令\s*\w|\b(?:given|assume|let|suppose)\b)/u;
+const choice = /(?:^|[\s:。；;,])(?:(?:应该|应)?选择?|choose|pick|select)\s*/gu;
+const correctChoice =
+  /^\s*(?:项|选项)?\s*(?:就是正确(?:的|选项)?|就对了|是对的|是正确(?:的)?|正确(?:答案)?|is\s+(?:(?:the\s+)?correct(?:\s+(?:answer|option))?|right)\b)/u;
+const alternatives = /^\s*(?:[?？、]|(?:和|或|与|还是)|\b(?:and|or|to)\b)/u;
+const choiceEnd = /^\s*[)）]?(?:\s*[。.!！]*\s*$|\s*[,，]\s*(?:因为|理由|because\b))/u;
+
+function affirmsChoice(tail: string) {
+  const verdict = correctChoice.exec(tail);
+  return !!verdict && !/^\s*(?:吗|么|[?？]|还是|\bor\b)/u.test(tail.slice(verdict[0].length));
+}
+
+function assertedValues(text: string) {
+  return clauses(text).flatMap((clause) =>
+    [...clause.matchAll(assertion)].flatMap((match) => {
+      const prefix =
+        clause
+          .slice(0, match.index)
+          .split(/[。;；，,]/u)
+          .at(-1) ?? "";
+      if (given.test(prefix)) return [];
+      return [clause.slice(match.index + match[0].length).replace(/^[(（]\s*/u, "")];
+    }),
+  );
+}
+
+function assertChoice(source: string, option: string) {
+  if (source.trim().replace(/[。!.！]+$/u, "") === option) return true;
+  if (
+    assertedValues(source).some(
+      (value) => value.startsWith(option) && choiceEnd.test(value.slice(1)),
+    )
+  )
+    return true;
+  for (const clause of clauses(source)) {
+    for (const match of clause.matchAll(
+      /(?<![\p{Script=Latin}\d])([a-z])(?![\p{Script=Latin}\d])/gu,
+    )) {
+      if (match[1] === option && affirmsChoice(clause.slice(match.index + 1))) return true;
+    }
+    for (const match of clause.matchAll(choice)) {
+      const rest = clause.slice(match.index + match[0].length);
+      if (
+        rest.startsWith(option) &&
+        (choiceEnd.test(rest.slice(1)) || affirmsChoice(rest.slice(1)))
+      )
+        return true;
+    }
+  }
+  return false;
+}
+
 function matchAnswer(candidate: string, answer: string): MatchKind | undefined {
   const raw = answer.trim();
   if (!raw) return;
-  if (isExactPassage(candidate, raw)) return "exact";
   const source = normalize(candidate);
   const target = normalize(raw);
+  if (/^[a-z]$/u.test(target)) return assertChoice(source, target) ? "normalized" : undefined;
   const bareValue = numeric(target);
+  // The sentence segmenter can turn a list of numbered options into individual
+  // spans. For bare scalars, an isolated option line is not an answer assertion.
+  if (
+    candidate.trim() === raw ||
+    (bareValue?.dimension !== "scalar" && isExactPassage(candidate, raw))
+  )
+    return "exact";
   const expected = bareValue || target.split(assertion).slice(1).map(numeric).find(Boolean);
   if (expected) {
     const equal = (actual: ReturnType<typeof value> | null) =>
@@ -94,13 +223,24 @@ function matchAnswer(candidate: string, answer: string): MatchKind | undefined {
     for (const [, n, u] of source.matchAll(quantity)) {
       if (equal(value(n, u))) return "quantity";
     }
-    // A bare number in running prose is evidence only as a stand-alone clause
-    // or in an answer assertion, not just a step number or arbitrary operand.
+    // Short scalars in prose require a conclusion, not an option label or given.
+    for (const asserted of assertedValues(source)) {
+      const n = leading.exec(asserted)?.[1];
+      if (!n) continue;
+      const tail = asserted.slice(n.length);
+      if (!alternatives.test(tail) && equal(value(n, leadingUnit.exec(tail)?.[1])))
+        return "quantity";
+    }
     for (const clause of clauses(source)) {
-      if (equal(numeric(clause))) return "quantity";
-      for (const asserted of clause.split(assertion).slice(1)) {
-        const n = leading.exec(asserted)?.[1];
-        if (n && equal(value(n))) return "quantity";
+      for (const match of clause.matchAll(choice)) {
+        const rest = clause.slice(match.index + match[0].length);
+        const n = leading.exec(rest)?.[1];
+        if (
+          n &&
+          (choiceEnd.test(rest.slice(n.length)) || affirmsChoice(rest.slice(n.length))) &&
+          equal(value(n))
+        )
+          return "quantity";
       }
     }
     if (bareValue) return;

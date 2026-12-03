@@ -185,7 +185,9 @@ function parseTurn(body?: Record<string, unknown>): Turn | undefined {
     typeof body.answer === "string" &&
     typeof body.thinking === "string" &&
     typeof body.confidence === "number" &&
-    Number.isFinite(body.confidence)
+    Number.isFinite(body.confidence) &&
+    (body.submissionId === undefined ||
+      (typeof body.submissionId === "string" && /^[\w-]{1,128}$/u.test(body.submissionId)))
   ) {
     return {
       kind: body.kind,
@@ -193,6 +195,7 @@ function parseTurn(body?: Record<string, unknown>): Turn | undefined {
       answer: body.answer,
       thinking: body.thinking,
       confidence: body.confidence,
+      submissionId: body.submissionId,
     };
   }
 }
