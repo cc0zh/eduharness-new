@@ -22,11 +22,17 @@ const testFlagPatterns = [
   /\bxfail\b/i,
   /\.\s*todo\b/i,
 ];
-const codeExtensions = /\.(?:ts|tsx|js|mjs|cjs|mts|cts|jsx)$/i;
+const codeExtensions = ['ts', 'tsx', 'js', 'mjs', 'cjs', 'mts', 'cts', 'jsx'];
+const codeExtensionPattern = new RegExp(`\\.(?:${codeExtensions.join('|')})$`, 'i');
 const testExtensions = /\.(?:test|spec)\.(?:ts|tsx|mts|cts|js|mjs|jsx)$/i;
+const testDirectories = ['__tests__', 'tests'];
+const auditedPathspecs = [
+  ...codeExtensions.map((extension) => `:(glob,icase)**/*.${extension}`),
+  ...testDirectories.flatMap((directory) => [`:(glob,icase)**/${directory}`, `:(glob,icase)**/${directory}/**`]),
+];
 
 export function isTestFile(path) {
-  return testExtensions.test(path) || /(?:^|\/)(?:__tests__|tests)(?:\/|$)/i.test(path);
+  return testExtensions.test(path) || path.toLowerCase().split('/').some((part) => testDirectories.includes(part));
 }
 
 function occurrences(text, pattern) {
@@ -73,12 +79,15 @@ export function auditChangedFiles(files) {
   const findings = [];
 
   for (const file of files) {
-    const { path, status, oldText = '', newText = '', addedLines = [], binary = false } = file;
-    if (isExcluded(path) || binary) continue;
-
-    if (status === 'D' && isTestFile(path)) findings.push(`deleted test file: ${path}`);
+    const { path, status, oldText = '', newText = '', addedLines = [] } = file;
+    if (isExcluded(path)) continue;
 
     if (isTestFile(path)) {
+      if (status === 'D') {
+        findings.push(`deleted test file: ${path}`);
+        continue;
+      }
+      // Known limitation: this textual count also counts expect( inside string literals.
       const oldCount = occurrences(withoutComments(oldText), /\bexpect\s*\(/);
       const newCount = occurrences(withoutComments(newText), /\bexpect\s*\(/);
       if (newCount < oldCount) findings.push(`test expect( count decreased by ${oldCount - newCount}: ${path}`);
@@ -88,7 +97,7 @@ export function auditChangedFiles(files) {
       }
     }
 
-    if (codeExtensions.test(path)) {
+    if (codeExtensionPattern.test(path)) {
       const added = addedLines.join('\n');
       for (const pattern of suppressionPatterns) {
         if (pattern.test(added)) findings.push(`new suppression comment (${pattern.source}): ${path}`);
@@ -105,9 +114,7 @@ function git(args, encoding = 'buffer') {
 
 function readBlob(hash) {
   if (/^0+$/.test(hash)) return '';
-  const bytes = git(['cat-file', 'blob', hash]);
-  if (bytes.includes(0)) return { binary: true, text: '' };
-  return bytes.toString('utf8');
+  return git(['cat-file', 'blob', hash]).toString('utf8');
 }
 
 function addedLinesFromPatch(patch) {
@@ -133,46 +140,43 @@ function addedLinesFromPatch(patch) {
 
 function decodePatchPath(value) {
   if (!value.startsWith('"')) return value;
-  let decoded = '';
-  for (let index = 1; index < value.length - 1; index += 1) {
-    if (value[index] !== '\\') {
-      decoded += value[index];
-      continue;
-    }
-    const escaped = value[++index];
-    const simple = { t: '\t', n: '\n', r: '\r', b: '\b', f: '\f', v: '\v', '\\': '\\', '"': '"' };
-    if (escaped in simple) decoded += simple[escaped];
-    else if (/[0-7]/.test(escaped)) {
-      const octal = value.slice(index, index + 3).match(/^[0-7]{1,3}/)[0];
-      decoded += String.fromCharCode(Number.parseInt(octal, 8));
-      index += octal.length - 1;
-    } else decoded += escaped;
-  }
-  return decoded;
+  // Even with core.quotePath=false, Git quotes paths containing control characters, quotes or backslashes.
+  const simple = { a: '\x07', t: '\t', n: '\n', r: '\r', b: '\b', f: '\f', v: '\v', '\\': '\\', '"': '"' };
+  return value.slice(1, -1).replace(/(?:\\[0-7]{3})+|\\[atnrbfv\\"]/g, (escaped) => {
+    if (escaped.length === 2) return simple[escaped[1]];
+    return Buffer.from(escaped.slice(1).split('\\').map((octal) => Number.parseInt(octal, 8))).toString('utf8');
+  });
 }
 
 export function changedFilesFromGit(range) {
-  const raw = git(['diff', '--raw', '--no-abbrev', '-z', '--no-renames', '--no-ext-diff', range]);
+  const diffRange = ['--no-renames', '--no-ext-diff', range, '--', ...auditedPathspecs];
+  const raw = git(['diff', '--raw', '--no-abbrev', '-z', ...diffRange]);
   const fields = raw.toString('utf8').split('\0');
   if (fields.at(-1) === '') fields.pop();
-  const numstat = git(['diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', range]).toString('utf8');
-  const binaryPaths = new Set(numstat.split('\0').filter((entry) => entry.startsWith('-\t-\t')).map((entry) => entry.slice(4)));
-  const addedLines = addedLinesFromPatch(git(['diff', '--unified=0', '--no-renames', '--no-ext-diff', range]).toString('utf8'));
+  // Force text only for audited paths, so attributes or NUL bytes cannot turn off the audit.
+  const patch = git([
+    '-c', 'core.quotePath=false', 'diff', '--text', '--no-textconv', '--no-color',
+    '--src-prefix=a/', '--dst-prefix=b/', '--unified=0', '--diff-filter=d', ...diffRange,
+  ]);
+  const addedLines = addedLinesFromPatch(patch.toString('utf8'));
   const files = [];
 
   for (let index = 0; index < fields.length; index += 2) {
     const header = fields[index];
     const path = fields[index + 1];
-    const [, , oldHash, newHash, status] = header.split(' ');
-    const oldBlob = readBlob(oldHash);
-    const newBlob = readBlob(newHash);
+    const [, , oldHash, newHash, rawStatus] = header.split(' ');
+    const status = rawStatus[0];
+    if (status === 'D') {
+      files.push({ path, status });
+      continue;
+    }
+    const checkAssertions = isTestFile(path);
     files.push({
       path,
-      status: status[0],
-      oldText: typeof oldBlob === 'string' ? oldBlob : '',
-      newText: typeof newBlob === 'string' ? newBlob : '',
+      status,
+      oldText: checkAssertions ? readBlob(oldHash) : '',
+      newText: checkAssertions ? readBlob(newHash) : '',
       addedLines: addedLines.get(path) ?? [],
-      binary: binaryPaths.has(path) || typeof oldBlob !== 'string' || typeof newBlob !== 'string',
     });
   }
   return files;
