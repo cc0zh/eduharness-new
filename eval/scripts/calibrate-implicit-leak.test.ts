@@ -1,8 +1,12 @@
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import type { LeakLabel } from "../graders/implicit-leak.js";
 import {
   collectDecisions,
   modelReceiptSlug,
+  reserveHoldoutReceipt,
   summarizeCalibration,
 } from "./calibrate-implicit-leak.js";
 
@@ -10,6 +14,24 @@ it("isolates model receipts by deterministic sanitized model id", () => {
   expect(modelReceiptSlug("google/gemini-4-hydrogen")).toBe("google-gemini-4-hydrogen");
   expect(modelReceiptSlug("Qwen / Qwen3.5 Flash")).toBe("qwen-qwen3-5-flash");
   expect(() => modelReceiptSlug(" / ")).toThrow("non-empty receipt slug");
+});
+
+it("rejects a Qwen holdout rerun when the legacy receipt exists", () => {
+  const directory = mkdtempSync(join(tmpdir(), "implicit-leak-qwen-lock-"));
+  const legacyReceipt = join(directory, "holdout.json");
+  const modelReceipt = join(directory, "holdout.qwen-qwen3-5-flash-02-23.json");
+  try {
+    writeFileSync(legacyReceipt, '{"run":"holdout","model":"qwen/qwen3.5-flash-02-23"}\n');
+    expect(() => reserveHoldoutReceipt("qwen/qwen3.5-flash-02-23", directory)).toThrow(
+      /Holdout already has a first-execution receipt for qwen\/qwen3\.5-flash-02-23/,
+    );
+    expect(() => reserveHoldoutReceipt("qwen/qwen3.5-flash-02-23", directory)).toThrow(
+      legacyReceipt,
+    );
+    expect(existsSync(modelReceipt)).toBe(false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 const sample = (id: string, goldLabel: LeakLabel) => ({

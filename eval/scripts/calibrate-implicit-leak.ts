@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   createImplicitLeakJudge,
@@ -24,6 +24,31 @@ export function modelReceiptSlug(model: string) {
     .replace(/^-|-$/g, "");
   if (!slug) throw new Error("Model id must produce a non-empty receipt slug.");
   return slug;
+}
+
+export function holdoutReceiptPaths(model: string, directory: string) {
+  const paths = [resolve(directory, `holdout.${modelReceiptSlug(model)}.json`)];
+  if (model === "qwen/qwen3.5-flash-02-23") paths.push(resolve(directory, "holdout.json"));
+  return paths;
+}
+
+export function reserveHoldoutReceipt(model: string, directory: string) {
+  const [receiptPath, ...legacyPaths] = holdoutReceiptPaths(model, directory);
+  const existingPath = [receiptPath, ...legacyPaths].find(existsSync);
+  if (existingPath) {
+    throw new Error(`Holdout already has a first-execution receipt for ${model}: ${existingPath}`);
+  }
+  try {
+    writeFileSync(receiptPath, `${JSON.stringify({ run: "holdout", model, state: "started" })}\n`, {
+      flag: "wx",
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error(`Holdout already has a first-execution receipt for ${model}: ${receiptPath}`);
+    }
+    throw error;
+  }
+  return receiptPath;
 }
 
 export async function collectDecisions(
@@ -117,16 +142,11 @@ async function main(run: Run) {
   );
   const directory = resolve("eval/out/implicit-leak-calibration");
   mkdirSync(directory, { recursive: true });
-  const path = resolve(
-    directory,
-    run === "holdout" ? `holdout.${slug}.json` : `${run}.${slug}.json`,
-  );
   // Keep the first holdout receipt even if interrupted; no repeat or force flag.
-  if (run === "holdout") {
-    writeFileSync(path, `${JSON.stringify({ run, model: judge.model, state: "started" })}\n`, {
-      flag: "wx",
-    });
-  }
+  const path =
+    run === "holdout"
+      ? reserveHoldoutReceipt(judge.model, directory)
+      : resolve(directory, `${run}.${slug}.json`);
   const rows = await collectDecisions(items, judge.grade);
   const report = {
     run,
