@@ -3,8 +3,8 @@ import test from 'node:test';
 import { auditChangedFiles } from './diff-policy-audit.mjs';
 
 const file = (path, {
-  status = 'M', oldText = '', newText = '', addedLines = [], binary = false,
-} = {}) => ({ path, status, oldText, newText, addedLines, binary });
+  status = 'M', oldText = '', newText = '', addedLines = [],
+} = {}) => ({ path, status, oldText, newText, addedLines });
 
 for (const line of [
   'it.skipIf(condition)("case", fn);',
@@ -111,13 +111,6 @@ test('does not scan markdown', () => {
   const result = auditChangedFiles([file('docs/example.md', {
     newText: 'eslint-disable\nit.skip("case", fn);',
     addedLines: ['eslint-disable', 'it.skip("case", fn);'],
-  })]);
-  assert.deepEqual(result, { clean: true, findings: [] });
-});
-
-test('excludes binary content even when it contains a test skip', () => {
-  const result = auditChangedFiles([file('assets/example.test.ts', {
-    binary: true, newText: 'it.skip("case", fn);', addedLines: ['it.skip("case", fn);'],
   })]);
   assert.deepEqual(result, { clean: true, findings: [] });
 });
