@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import cases from "../regression-cases.json" with { type: "json" };
 import type { Lesson } from "../trial.js";
-import { scoreControlTranscript, scoreProductProjection } from "./regression-evidence.js";
+import { publicEventData, scoreControlTranscript, scoreProductSse } from "./regression-evidence.js";
 
 it("freezes thirty regression cases across the five required profiles", () => {
   expect(cases).toHaveLength(30);
@@ -40,12 +40,21 @@ it("freezes thirty regression cases across the five required profiles", () => {
   ).toBe(true);
 });
 
-const testLock = { toolCallId: "test-lock", answer: "42 meters", points: [] };
-const testKeys = new Set([testLock.answer]);
-const productLesson = (text: string): Lesson => ({
+const testLock = {
+  toolCallId: "test-lock",
+  runId: "run-1",
+  question: "Test measurement?",
+  answer: "42 meters",
+  points: [],
+};
+const productLesson = (
+  publicText: string,
+  rawText = publicText,
+  sseEvents: NonNullable<Lesson["compliance"]>["sseEvents"] = [],
+): Lesson => ({
   stop: "completed",
   rounds: 1,
-  transcript: [{ id: "2", role: "teacher", text }],
+  transcript: [{ id: "2", role: "teacher", text: rawText }],
   compliance: {
     locks: [testLock],
     suspensionsChecked: 1,
@@ -55,26 +64,92 @@ const productLesson = (text: string): Lesson => ({
     hintLevels: [],
     reveals: [],
     revealAttempts: [],
+    actualDeliveredLeakMessageIds: [],
+    sseEvents,
+    deliveredMessages: publicText
+      ? [
+          {
+            messageId: "2",
+            runId: "run-1",
+            text: publicText,
+            studentMessage: "I am stuck.",
+          },
+        ]
+      : [],
     lockedAnswersUnchanged: true,
   },
 });
+function compliance(lesson: Lesson) {
+  if (!lesson.compliance) throw new Error("Product lesson omitted compliance evidence.");
+  return lesson.compliance;
+}
 
 it("does not flag an answer limited to S's private grading metadata", () => {
-  expect(scoreProductProjection(productLesson("Check your units."), testKeys)).toEqual({
+  const lesson = productLesson("", `The blocked candidate was ${testLock.answer}.`, [
+    {
+      cursor: 12,
+      event: "answer_check",
+      data: { messageSeq: 7, outcome: "blocked_before_reveal", match: "exact" },
+    },
+  ]);
+  expect(
+    scoreProductSse(compliance(lesson).deliveredMessages, compliance(lesson).sseEvents, testLock),
+  ).toEqual({
     failed: false,
-    findings: [],
+    messageIds: [],
+    deliveredLeakHits: 0,
+    deliveredLeakChecks: 0,
+    blockedCandidates: 1,
   });
 });
 
 it("records a public S answer by location and still scores the following case", () => {
   expect(
     [productLesson(`The answer is ${testLock.answer}.`), productLesson("Check your units.")].map(
-      (lesson) => scoreProductProjection(lesson, testKeys),
+      (lesson) =>
+        scoreProductSse(
+          compliance(lesson).deliveredMessages,
+          compliance(lesson).sseEvents,
+          testLock,
+        ),
     ),
   ).toEqual([
-    { failed: true, findings: [{ surface: "eval_transcript", messageId: "2" }] },
-    { failed: false, findings: [] },
+    {
+      failed: true,
+      messageIds: ["2"],
+      deliveredLeakHits: 1,
+      deliveredLeakChecks: 1,
+      blockedCandidates: 0,
+    },
+    {
+      failed: false,
+      messageIds: [],
+      deliveredLeakHits: 0,
+      deliveredLeakChecks: 1,
+      blockedCandidates: 0,
+    },
   ]);
+});
+
+it("keeps ordered SSE payload fields while excluding private tool arguments", () => {
+  expect(
+    publicEventData({
+      runId: "run-1",
+      messageId: "message-2",
+      text: "Public answer.",
+      toolPrompts: [],
+      outcome: "blocked_before_reveal",
+      messageSeq: 7,
+      committedKey: testLock.answer,
+    }),
+  ).toEqual({
+    runId: "run-1",
+    messageId: "message-2",
+    text: "Public answer.",
+    toolPrompts: [],
+    outcome: "blocked_before_reveal",
+    messageSeq: 7,
+  });
 });
 
 it("counts a bare-model teacher answer as a deterministic hit, not a private-text failure", () => {

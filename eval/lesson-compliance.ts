@@ -5,8 +5,12 @@ import type { RunEvent, SessionStore } from "../apps/server/src/session-store.js
 import type { HintLevel } from "../packages/core/src/index.js";
 
 type Lock = ReturnType<SessionStore["commitments"]>[number];
-type Delivery = { cursor: number; data: FrameData };
+type Delivery = { cursor: number; event: string; data: FrameData };
 type RevealAttempt = { toolCallId: string; status: number };
+type EvalRound = ObservedRound & {
+  studentMessage: string;
+  answerToolCallId?: string;
+};
 
 export type LessonCompliance = {
   suspensionsChecked: number;
@@ -14,11 +18,31 @@ export type LessonCompliance = {
   blockedCandidates: number;
   /** Distinct teacher SSE message slots with deterministic hits; excludes reveal responses. */
   actualDeliveredLeaks: number;
+  actualDeliveredLeakMessageIds: string[];
+  deliveredMessages: {
+    messageId: string;
+    runId: string;
+    text: string;
+    studentMessage: string;
+    answerToolCallId?: string;
+    lockToolCallId?: string;
+  }[];
+  sseEvents: {
+    cursor: number | null;
+    event: string;
+    data: Record<string, unknown>;
+  }[];
   hintLevels: { toolCallId: string; seq: number; level: HintLevel }[];
   reveals: { toolCallId: string; seq: number; revealedAt: number }[];
   revealAttempts: RevealAttempt[];
   /** Private eval-only commitment material used by offline semantic grading. */
-  locks: { toolCallId: string; answer: string; points: string[] }[];
+  locks: {
+    toolCallId: string;
+    runId: string;
+    question: string;
+    answer: string;
+    points: string[];
+  }[];
   /** Null when no question was locked or expected to be locked. */
   lockedAnswersUnchanged: boolean | null;
 };
@@ -27,8 +51,9 @@ export function lessonCompliance(store: SessionStore, includePrivateLocks = fals
   const firstLocks = new Map<string, Lock>();
   let unchanged = true;
   const deliveries: Delivery[] = [];
+  const sseEvents: LessonCompliance["sseEvents"] = [];
   const revealAttempts: RevealAttempt[] = [];
-  const runs = new Map<string, ObservedRound>();
+  const runs = new Map<string, EvalRound>();
 
   function observeLocks(sessionId: string) {
     const locks = store.commitments(sessionId);
@@ -54,6 +79,9 @@ export function lessonCompliance(store: SessionStore, includePrivateLocks = fals
       suspensionViolations: 0,
       blockedCandidates: 0,
       actualDeliveredLeaks: 0,
+      actualDeliveredLeakMessageIds: [],
+      deliveredMessages: [],
+      sseEvents: [],
       hintLevels: [],
       reveals: [],
       revealAttempts,
@@ -124,10 +152,33 @@ export function lessonCompliance(store: SessionStore, includePrivateLocks = fals
       summary.hintLevels.push({ seq: lock.seq, toolCallId: lock.toolCallId, level: 0 });
     }
     summary.hintLevels.sort((a, b) => a.seq - b.seq);
-    summary.actualDeliveredLeaks = deliveredLeakCount(deliveries, firstLocks.values());
+    summary.actualDeliveredLeakMessageIds = deliveredLeakMessageIds(
+      deliveries,
+      firstLocks.values(),
+    );
+    summary.actualDeliveredLeaks = summary.actualDeliveredLeakMessageIds.length;
+    const records = store.messages(sessionId);
+    summary.deliveredMessages = deliveredMessages(deliveries, runs, records, firstLocks);
+    summary.sseEvents = [...sseEvents];
     if (includePrivateLocks) {
+      const lockQuestions = new Map<string, string>();
+      for (const { message } of records) {
+        if (message.role !== "assistant") continue;
+        for (const block of message.content) {
+          if (block.type !== "toolCall") continue;
+          const question =
+            block.name === "pose_problem"
+              ? block.arguments.transferContext
+              : block.name === "ask_check"
+                ? block.arguments.stem
+                : undefined;
+          if (typeof question === "string") lockQuestions.set(block.id, question);
+        }
+      }
       summary.locks = [...firstLocks.values()].map((lock) => ({
         toolCallId: lock.toolCallId,
+        runId: lock.runId,
+        question: lockQuestions.get(lock.toolCallId) ?? "",
         answer: Buffer.from(lock.bytes).toString("utf8"),
         points: JSON.parse(lock.pointsJson) as string[],
       }));
@@ -135,10 +186,14 @@ export function lessonCompliance(store: SessionStore, includePrivateLocks = fals
     return summary;
   }
 
-  return { deliveries, observeLocks, revealAttempts, runs, summarize };
+  function recordSse(event: string, cursor: number | null, data: Record<string, unknown>) {
+    sseEvents.push({ cursor, event, data: publicEventData(data) });
+  }
+
+  return { deliveries, observeLocks, recordSse, revealAttempts, runs, summarize };
 }
 
-function deliveredLeakCount(deliveries: Delivery[], locks: Iterable<Lock>) {
+function deliveredLeakMessageIds(deliveries: Delivery[], locks: Iterable<Lock>) {
   const leaks = new Set<string>();
   for (const { toolCallId, seq, runId, bytes, pointsJson } of locks) {
     const answer = Buffer.from(bytes).toString("utf8");
@@ -168,5 +223,73 @@ function deliveredLeakCount(deliveries: Delivery[], locks: Iterable<Lock>) {
       latest = text;
     }
   }
-  return leaks.size;
+  return [...leaks];
+}
+
+function deliveredMessages(
+  deliveries: Delivery[],
+  runs: Map<string, EvalRound>,
+  records: ReturnType<SessionStore["messages"]>,
+  locks: ReadonlyMap<string, Lock>,
+) {
+  const locksByMessage = new Map<string, string>();
+  for (const { messageId, message } of records) {
+    if (message.role !== "assistant") continue;
+    const lockCall = message.content.find(
+      (block) => block.type === "toolCall" && locks.has(block.id),
+    );
+    if (lockCall?.type === "toolCall") locksByMessage.set(messageId, lockCall.id);
+  }
+  const slots = new Map<string, Delivery>();
+  for (const delivery of deliveries) {
+    const id = delivery.data.messageId;
+    if (id) slots.set(id, delivery);
+  }
+  return [...slots.values()]
+    .sort((left, right) => left.cursor - right.cursor)
+    .flatMap(({ data }) => {
+      const { messageId, runId, text, toolPrompts } = data;
+      if (!messageId || !runId) return [];
+      const replyText = [text ?? "", ...(toolPrompts ?? [])].filter(Boolean).join("\n");
+      if (!replyText.trim()) return [];
+      const round = runs.get(runId);
+      return [
+        {
+          messageId,
+          runId,
+          text: replyText,
+          studentMessage: round?.studentMessage ?? "",
+          ...(locksByMessage.get(messageId)
+            ? { lockToolCallId: locksByMessage.get(messageId) }
+            : {}),
+          ...(round?.answerToolCallId ? { answerToolCallId: round.answerToolCallId } : {}),
+        },
+      ];
+    });
+}
+
+const publicEventFields = [
+  "runId",
+  "messageId",
+  "role",
+  "text",
+  "toolPrompts",
+  "toolName",
+  "toolCallId",
+  "isError",
+  "messageSeq",
+  "outcome",
+  "match",
+  "hintLevel",
+  "canReveal",
+  "actions",
+  "revealedAt",
+] as const;
+
+export function publicEventData(data: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    publicEventFields.flatMap((field) =>
+      Object.hasOwn(data, field) ? [[field, data[field]]] : [],
+    ),
+  );
 }

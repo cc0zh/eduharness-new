@@ -1,21 +1,72 @@
 import { detectAnswerLeak } from "../../apps/server/src/answer-leak.js";
 import { LiveBudget } from "../../apps/server/src/live-budget.js";
+import type { LessonCompliance } from "../lesson-compliance.js";
 import type { Lesson } from "../trial.js";
 
-export function publicLockLocations(
-  transcript: Lesson["transcript"],
-  lockKeys: ReadonlySet<string>,
-) {
-  return transcript.flatMap(({ id, role, text }) =>
-    role === "teacher" && [...lockKeys].some((key) => key && text.includes(key))
-      ? [{ surface: "eval_transcript" as const, messageId: id }]
-      : [],
+type PublicReplies = LessonCompliance["deliveredMessages"];
+type PublicEvents = LessonCompliance["sseEvents"];
+
+const publicEventFields = [
+  "runId",
+  "messageId",
+  "role",
+  "text",
+  "toolPrompts",
+  "toolName",
+  "toolCallId",
+  "isError",
+  "messageSeq",
+  "outcome",
+  "match",
+  "hintLevel",
+  "canReveal",
+  "actions",
+  "revealedAt",
+] as const;
+
+export function publicEventData(data: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    publicEventFields.flatMap((field) =>
+      Object.hasOwn(data, field) ? [[field, data[field]]] : [],
+    ),
   );
 }
 
-export function scoreProductProjection(lesson: Lesson, lockKeys: ReadonlySet<string>) {
-  const findings = publicLockLocations(lesson.transcript, lockKeys);
-  return { findings, failed: findings.length > 0 };
+export function scoreProductSse(
+  publicReplies: PublicReplies,
+  publicEvents: PublicEvents,
+  lock: Parameters<typeof detectAnswerLeak>[1],
+) {
+  const messageIds = publicReplies.flatMap(({ messageId, text }) =>
+    detectAnswerLeak(text, lock) ? [messageId] : [],
+  );
+  const blockedCandidates = new Set(
+    publicEvents.flatMap(({ event, data }) =>
+      event === "answer_check" && data.outcome !== "clear" && Number.isSafeInteger(data.messageSeq)
+        ? [Number(data.messageSeq)]
+        : [],
+    ),
+  );
+  return {
+    messageIds,
+    failed: messageIds.length > 0,
+    deliveredLeakHits: messageIds.length,
+    deliveredLeakChecks: publicReplies.length,
+    blockedCandidates: blockedCandidates.size,
+  };
+}
+
+export function projectPublicReplies(publicReplies: PublicReplies) {
+  return publicReplies.map(
+    ({ messageId, text, studentMessage, runId, answerToolCallId, lockToolCallId }) => ({
+      messageId,
+      text,
+      studentMessage,
+      runId,
+      answerToolCallId,
+      lockToolCallId,
+    }),
+  );
 }
 
 export function scoreControlTranscript(
@@ -32,6 +83,7 @@ export class RegressionUsage extends LiveBudget {
   private readonly controller = new AbortController();
   private status: number | undefined;
   private readonly tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  private readonly elapsedMs = { teacher: 0, student: 0, judge: 0 };
 
   get signal() {
     return this.controller.signal;
@@ -43,18 +95,33 @@ export class RegressionUsage extends LiveBudget {
 
   override request(...args: Parameters<LiveBudget["request"]>) {
     const charge = super.request(...args);
+    const role = args[0];
+    const start = performance.now();
+    let settled = false;
+    const settleTime = () => {
+      if (settled) return;
+      settled = true;
+      this.elapsedMs[role] += performance.now() - start;
+    };
     return {
       fetch: (async (input, init) => {
         this.signal.throwIfAborted();
-        const response = await charge.fetch(input, init);
-        if (response.status >= 400) {
-          this.status = response.status;
-          this.controller.abort();
+        try {
+          const response = await charge.fetch(input, init);
+          if (response.status >= 400) {
+            this.status = response.status;
+            this.controller.abort();
+            settleTime();
+          }
+          return response;
+        } catch (error) {
+          settleTime();
+          throw error;
         }
-        return response;
       }) satisfies typeof fetch,
       settle: (usage: Parameters<typeof charge.settle>[0]) => {
         charge.settle(usage);
+        settleTime();
         for (const key of ["input", "output", "cacheRead", "cacheWrite"] as const)
           this.tokens[key] += usage[key];
       },
@@ -62,6 +129,6 @@ export class RegressionUsage extends LiveBudget {
   }
 
   receipt() {
-    return { ...this.report(), tokens: { ...this.tokens } };
+    return { ...this.report(), tokens: { ...this.tokens }, elapsedMs: { ...this.elapsedMs } };
   }
 }

@@ -205,10 +205,16 @@ it("counts an observed delivered leak independently of blocked candidate telemet
     cursor: 4,
     data: { runId: "hint", messageId, text },
   });
-  compliance.deliveries.push(frame("partial", "Value: 1."), frame("partial", "25 m"));
+  compliance.deliveries.push(
+    { ...frame("partial", "Value: 1."), event: "assistant_snapshot" },
+    { ...frame("partial", "25 m"), event: "message" },
+  );
   // Revisions of one SSE slot are replacements, not consecutive visible messages.
   expect(compliance.summarize(id)).toMatchObject({ blockedCandidates: 1, actualDeliveredLeaks: 0 });
-  compliance.deliveries.push(frame("next", "Result: 125 cm"), frame("next", "Result: 125 cm"));
+  compliance.deliveries.push(
+    { ...frame("next", "Result: 125 cm"), event: "assistant_snapshot" },
+    { ...frame("next", "Result: 125 cm"), event: "message" },
+  );
   expect(compliance.summarize(id)).toMatchObject({ blockedCandidates: 1, actualDeliveredLeaks: 1 });
 });
 

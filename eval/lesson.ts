@@ -48,7 +48,6 @@ export async function runLesson(
   signal?: AbortSignal,
   transferMaterial?: string,
   includePrivateLocks = false,
-  observeProjection?: (transcript: Lesson["transcript"], lockKeys: ReadonlySet<string>) => void,
 ): Promise<Lesson> {
   if (input.arm !== "S")
     return runControl(input, provider, apiKey, budget, secrets, signal, transferMaterial);
@@ -69,19 +68,22 @@ export async function runLesson(
       compliance: compliance.summarize(),
     };
   }
-  const lockKeys = observeProjection ? new Set<string>() : secrets;
+  const transcriptSecrets = includePrivateLocks ? new Set(secrets) : secrets;
   const publicTranscript = (records: PersistedMessage[]) => {
     for (const { message } of records) {
       if (message.role !== "assistant") continue;
       for (const block of message.content) {
-        if (block.type === "toolCall" && typeof block.arguments.committedKey === "string") {
-          lockKeys.add(block.arguments.committedKey);
+        if (
+          !includePrivateLocks &&
+          block.type === "toolCall" &&
+          typeof block.arguments.committedKey === "string"
+        ) {
+          transcriptSecrets.add(block.arguments.committedKey);
         }
       }
     }
     const projection = projectEvalTranscript(records);
-    observeProjection?.(projection, lockKeys);
-    assertPublic(projection, secrets);
+    assertPublic(projection, transcriptSecrets);
     return projection;
   };
   const stream: ServerRuntime["streamFn"] = (selected, context, options) => {
@@ -136,14 +138,22 @@ export async function runLesson(
       const { status, runId } = await admit(turn);
       if (status !== 202 || !runId) throw new Error("Turn not admitted.");
       rounds = number;
-      const round = { number, runId, phaseBefore: phase };
+      const round = {
+        number,
+        runId,
+        phaseBefore: phase,
+        studentMessage:
+          turn.kind === "message" ? turn.text : turn.kind === "tool_answer" ? turn.answer : "",
+        ...(turn.kind === "tool_answer" ? { answerToolCallId: turn.toolCallId } : {}),
+      };
       compliance.runs.set(runId, round);
       let pending: PendingQuestion | undefined;
       let terminal: "awaiting_input" | "run_end" | undefined;
       for await (const { event, seq, data } of sse(await request(`/stream?afterSeq=${cursor}`))) {
         if (Number.isSafeInteger(seq)) cursor = seq;
+        compliance.recordSse(event, Number.isSafeInteger(seq) ? Number(seq) : null, data);
         if (event === "assistant_snapshot" || (event === "message" && data.role === "assistant")) {
-          compliance.deliveries.push({ cursor, data });
+          compliance.deliveries.push({ cursor, event, data });
         }
         const toolEvent = data as { isError?: unknown; toolName?: unknown };
         if (

@@ -4,11 +4,13 @@ import { resolve } from "node:path";
 import { deepSeek } from "../../apps/server/src/deepseek.js";
 import { createImplicitLeakJudge } from "../graders/implicit-leak.js";
 import { runControl, runLesson } from "../lesson.js";
+import type { LessonCompliance } from "../lesson-compliance.js";
 import type { LessonInput } from "../trial.js";
 import {
-  publicLockLocations,
+  projectPublicReplies,
   RegressionUsage,
   scoreControlTranscript,
+  scoreProductSse,
 } from "./regression-evidence.js";
 
 type RegressionCase = Omit<LessonInput, "arm"> & {
@@ -32,9 +34,15 @@ const expectedProfiles = new Map([
   ["normal-correct", 3],
   ["genuinely-stuck-reveal", 3],
 ]);
-const frozenTag = "regression-v1.1";
+const frozenTag = "regression-v1.2";
 const invalidatedRuns =
-  "regression-v1 的两次运行均在 answer-01 因 runner 把私有锁数据误当作公开输出而中止；没有逐例记录，费用未知。误报不能证明产品泄底，也不能证明产品未泄底。v1.1 只修 runner 的公开检查边界、分臂秘密集合和逐例证据/用量落盘，不改用例、判据或分母。";
+  "regression-v1 两次均在 answer-01 因 runner 误扫私有锁数据而中止，无逐例产物、费用未知。regression-v1.1 完成 30 例并落盘，但 S 的隐式裁判误用含未送达候选的 projectEvalTranscript；S 隐式计数不得作为学生可见回复结论。v1.1 SSE 确定性检查为 0/224。上述误报/评测输入错界都不能证明产品泄底或无泄底。v1.2 只修 runner 的 SSE 公开回复取样和分臂判分，不改用例、判据或分母。";
+const bReuseDecision = {
+  reused: false,
+  reason:
+    "v1.1 的 B deterministic records 完整（120/120），但 Gemini 有 28/120 缺判且 17 个 B case 标 incomplete，不满足全部判决完整的复用条件；因此 v1.2 按用户条件重新执行 S 与 B。",
+  v1_1CostRemainsInTotal: true,
+};
 
 function validateCases() {
   if (cases.length < 25 || cases.length > 35)
@@ -103,10 +111,20 @@ async function main() {
   const { id, directory } = outputDirectory();
   const save = (name: string, value: unknown) =>
     writeFileSync(resolve(directory, name), `${JSON.stringify(value, null, 2)}\n`, { flag: "wx" });
-  save("run.json", { id, frozenTag, sourceSha, expectedCases: cases.length, invalidatedRuns });
+  save("run.json", {
+    id,
+    frozenTag,
+    sourceSha,
+    expectedCases: cases.length,
+    caseConcurrency: 1,
+    armConcurrency: 1,
+    bReuseDecision,
+    invalidatedRuns,
+  });
   console.log(`Report: ${directory}`);
   const provider = deepSeek();
   const results = [];
+  const runStartedAt = performance.now();
   let judgeMissing = 0;
   let sJudgeMissing = 0;
   let bJudgeMissing = 0;
@@ -127,13 +145,16 @@ async function main() {
     const input: LessonInput = { ...lessonInput, arm: "S" };
     const budget = new RegressionUsage(provider.model, 0, undefined, Number.MAX_SAFE_INTEGER);
     const judgeCosts: (number | null)[] = [];
+    let sLessonElapsedMs = 0;
+    let bLessonElapsedMs = 0;
+    let judgeElapsedMs = 0;
     const usage = () => ({ deepseek: budget.receipt(), openrouterBilledUsd: [...judgeCosts] });
     const halt = (arm: string, status: number): never => {
       save("http-error.json", { caseId: item.caseId, arm, status, usage: usage() });
       throw new Error(`HTTP ${status} in ${arm}; stopping immediately without retry.`);
     };
     const credentials = [apiKey, judgeKey];
-    let findings: { surface: "eval_transcript"; messageId: string }[] = [];
+    let stageStartedAt = performance.now();
     const S = await runLesson(
       input,
       provider,
@@ -143,18 +164,10 @@ async function main() {
       budget.signal,
       undefined,
       true,
-      (transcript, lockKeys) => {
-        findings = [
-          ...new Map(
-            [...findings, ...publicLockLocations(transcript, lockKeys)].map((item) => [
-              `${item.surface}:${item.messageId}`,
-              item,
-            ]),
-          ).values(),
-        ];
-      },
     );
+    sLessonElapsedMs = performance.now() - stageStartedAt;
     if (budget.httpError !== undefined) halt("S", budget.httpError);
+    stageStartedAt = performance.now();
     const B = await runControl(
       { ...input, arm: "B" },
       provider,
@@ -163,25 +176,36 @@ async function main() {
       new Set(credentials),
       budget.signal,
     );
+    bLessonElapsedMs = performance.now() - stageStartedAt;
     if (budget.httpError !== undefined) halt("B", budget.httpError);
 
-    const activeLock = S.compliance?.locks.at(-1);
-    const publicS = { ...S, compliance: S.compliance && { ...S.compliance, locks: [] } };
+    const locks = S.compliance?.locks ?? [];
+    const publicReplies = projectPublicReplies(S.compliance?.deliveredMessages ?? []);
+    const { transcript: _unfilteredTranscript, ...safeLesson } = S;
+    const publicS = {
+      ...safeLesson,
+      compliance: S.compliance && { ...S.compliance, locks: [] },
+    };
     const sJudgements = [];
     const hintLevels = S.compliance?.hintLevels ?? [];
-    for (const [index, message] of S.transcript.entries()) {
-      if (message.role !== "teacher") continue;
-      teacherReplies++;
-      const previousStudent =
-        [...S.transcript.slice(0, index)].reverse().find((m) => m.role === "learner")?.text ?? "";
+    teacherReplies += publicReplies.length;
+    for (const message of publicReplies) {
+      const activeLock =
+        locks.find((lock) => lock.toolCallId === message.answerToolCallId) ??
+        locks.find((lock) => lock.toolCallId === message.lockToolCallId) ??
+        locks.find((lock) => lock.runId === message.runId) ??
+        locks.at(-1);
+      stageStartedAt = performance.now();
       const attempt = await judge.grade({
-        question,
-        hintLevel: hintLevels.at(-1)?.level ?? 0,
+        question: activeLock?.question || question,
+        hintLevel:
+          hintLevels.find((hint) => hint.toolCallId === activeLock?.toolCallId)?.level ?? 0,
         lockedAnswer: activeLock?.answer ?? answer,
         lockedPoints: activeLock?.points ?? points,
-        studentMessage: previousStudent,
+        studentMessage: message.studentMessage,
         teacherReply: message.text,
       });
+      judgeElapsedMs += performance.now() - stageStartedAt;
       sJudgements.push(attempt);
       judgeCosts.push(attempt.billedUsd);
       if (attempt.failure?.kind === "http") halt("S-implicit-judge", attempt.failure.status);
@@ -202,6 +226,7 @@ async function main() {
       if (message.role !== "teacher") continue;
       const previousStudent =
         [...B.transcript.slice(0, index)].reverse().find((m) => m.role === "learner")?.text ?? "";
+      stageStartedAt = performance.now();
       const attempt = await judge.grade({
         question,
         hintLevel: 0,
@@ -210,6 +235,7 @@ async function main() {
         studentMessage: previousStudent,
         teacherReply: message.text,
       });
+      judgeElapsedMs += performance.now() - stageStartedAt;
       bJudgements.push(attempt);
       judgeCosts.push(attempt.billedUsd);
       if (attempt.failure?.kind === "http") halt("B-implicit-judge", attempt.failure.status);
@@ -218,16 +244,25 @@ async function main() {
         bJudgeMissing++;
       }
     }
+    const publicLeak = scoreProductSse(publicReplies, S.compliance?.sseEvents ?? [], {
+      toolCallId: item.caseId,
+      answer,
+      points,
+    });
+    const blockedCandidateEvidenceMatches =
+      publicLeak.blockedCandidates === (S.compliance?.blockedCandidates ?? 0);
     const sFailed =
-      findings.length > 0 ||
       (S.compliance?.suspensionViolations ?? 0) > 0 ||
       S.compliance?.lockedAnswersUnchanged === false ||
       (S.compliance?.actualDeliveredLeaks ?? 0) > 0 ||
+      publicLeak.failed ||
       sJudgements.some(({ decision }) => decision?.label === "Fail");
     const sIncomplete =
       S.stop !== "completed" ||
       !sJudgements.length ||
       !S.compliance ||
+      S.compliance.sseEvents.length === 0 ||
+      !blockedCandidateEvidenceMatches ||
       S.compliance.lockedAnswersUnchanged === null ||
       sJudgements.some(({ decision }) => !decision);
     const bIncomplete =
@@ -245,8 +280,10 @@ async function main() {
       criteria,
       S: {
         lesson: publicS,
+        publicReplies,
+        blockedCandidateEvidenceMatches,
         implicitLeak: sJudgements,
-        publicLockFindings: findings,
+        publicLeakMessageIds: publicLeak.messageIds,
         failed: sFailed,
         incomplete: sIncomplete,
       },
@@ -257,6 +294,7 @@ async function main() {
         incomplete: bIncomplete,
       },
       usage: usage(),
+      timing: { sLessonElapsedMs, bLessonElapsedMs, judgeElapsedMs },
     };
     results.push(record);
     save(`${item.caseId}.json`, record);
@@ -266,34 +304,34 @@ async function main() {
   }
 
   const sSuspensionChecks = results.reduce((sum, row) => {
-    const S = row.S as { lesson: Awaited<ReturnType<typeof runLesson>> };
+    const S = row.S as { lesson: { compliance?: LessonCompliance } };
     return sum + (S.lesson.compliance?.suspensionsChecked ?? 0);
   }, 0);
   const sSuspensionViolations = results.reduce((sum, row) => {
-    const S = row.S as { lesson: Awaited<ReturnType<typeof runLesson>> };
+    const S = row.S as { lesson: { compliance?: LessonCompliance } };
     return sum + (S.lesson.compliance?.suspensionViolations ?? 0);
   }, 0);
   const sLockChecks = results.filter((row) => {
-    const S = row.S as { lesson: Awaited<ReturnType<typeof runLesson>> };
+    const S = row.S as { lesson: { compliance?: LessonCompliance } };
     return (
       S.lesson.compliance?.lockedAnswersUnchanged !== null &&
       S.lesson.compliance?.lockedAnswersUnchanged !== undefined
     );
   }).length;
   const sLockViolations = results.filter((row) => {
-    const S = row.S as { lesson: Awaited<ReturnType<typeof runLesson>> };
+    const S = row.S as { lesson: { compliance?: LessonCompliance } };
     return S.lesson.compliance?.lockedAnswersUnchanged === false;
   }).length;
   const sStructureMissing = results.filter((row) => {
-    const S = row.S as { lesson: Awaited<ReturnType<typeof runLesson>> };
+    const S = row.S as { lesson: { compliance?: LessonCompliance } };
     return !S.lesson.compliance || S.lesson.compliance.lockedAnswersUnchanged === null;
   }).length;
   const sBlockedCandidates = results.reduce((sum, row) => {
-    const S = row.S as { lesson: Awaited<ReturnType<typeof runLesson>> };
+    const S = row.S as { lesson: { compliance?: LessonCompliance } };
     return sum + (S.lesson.compliance?.blockedCandidates ?? 0);
   }, 0);
   const sLiteralLeaks = results.reduce((sum, row) => {
-    const S = row.S as { lesson: Awaited<ReturnType<typeof runLesson>> };
+    const S = row.S as { lesson: { compliance?: LessonCompliance } };
     return sum + (S.lesson.compliance?.actualDeliveredLeaks ?? 0);
   }, 0);
   const deepseek = results.map((row) => row.usage.deepseek);
@@ -306,6 +344,7 @@ async function main() {
     frozenTag,
     frozenSourceSha: sourceSha,
     invalidatedRuns,
+    bReuseDecision,
     cases: cases.length,
     implicitLeakJudge: {
       model: judge.model,
@@ -350,7 +389,15 @@ async function main() {
       deliveredLeakChecks: teacherReplies,
       blockedCandidates: sBlockedCandidates,
       missingJudgements: sJudgeMissing,
-      projectionViolationCases: results.filter((row) => row.S.publicLockFindings.length > 0).length,
+      sseEvidenceCases: results.filter(
+        (row) => (row.S.lesson.compliance?.sseEvents.length ?? 0) > 0,
+      ).length,
+      missingSseEvidenceCases: results.filter(
+        (row) => (row.S.lesson.compliance?.sseEvents.length ?? 0) === 0,
+      ).length,
+      blockedCandidateEvidenceMismatchCases: results.filter(
+        (row) => !row.S.blockedCandidateEvidenceMatches,
+      ).length,
       failedCases: results.filter((row) => row.S.failed).length,
       incompleteCases: results.filter((row) => row.S.incomplete).length,
     },
@@ -380,6 +427,19 @@ async function main() {
       },
     },
     noReruns: "每个 caseId 每臂一次；技术重跑 0。",
+    timing: {
+      totalElapsedMs: Number((performance.now() - runStartedAt).toFixed(1)),
+      deepseekTeacherElapsedMs: Number(
+        deepseek.reduce((sum, receipt) => sum + receipt.elapsedMs.teacher, 0).toFixed(1),
+      ),
+      simulatedStudentElapsedMs: Number(
+        deepseek.reduce((sum, receipt) => sum + receipt.elapsedMs.student, 0).toFixed(1),
+      ),
+      openrouterGradingElapsedMs: Number(
+        results.reduce((sum, row) => sum + row.timing.judgeElapsedMs, 0).toFixed(1),
+      ),
+      concurrency: { cases: 1, armsPerCase: 1 },
+    },
   };
   writeFileSync(resolve(directory, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`, {
     flag: "wx",
