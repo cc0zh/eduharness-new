@@ -44,6 +44,34 @@ const phase = (id: string, next: string, checkPassed?: boolean) =>
   );
 const board = (id: string, text: string) => call(id, "update_board", { text });
 
+const unitHandout = String.raw`### 方法｜统一计量单位
+
+**先认单位，再比较数值。** 数字看起来大，不一定代表路更长。
+
+换算关系：\(1\,\mathrm{km}=1000\,\mathrm{m}\)
+
+| 表示方式 | 计量单位 | 何时选用 |
+| --- | --- | --- |
+| 以米表示 | 米（m） | 比较操场、街区等较短距离 |
+| 以千米表示 | 千米（km） | 比较地图上的较长路线 |
+
+\[
+\text{千米数}=\frac{\text{米数}}{1000}
+\]
+
+1. 给每个读数标上单位。
+2. 选定一个共同单位。
+3. 按题意比较或作差。`;
+
+const practiceHandout = String.raw`### 迁移｜读地图
+
+- 抄下两段路的读数与单位。
+- 选一个共同单位，再计算相差多少。
+
+$$
+\text{路程差}=\text{较长路程}-\text{较短路程}
+$$`;
+
 function reply({ messages }: TranscriptContext): {
   text?: string;
   calls?: ToolCall[];
@@ -75,10 +103,7 @@ function reply({ messages }: TranscriptContext): {
       return {
         text: "你找到了关键：单位相同时，数字的大小才有可比性。来做一道迁移练习。",
         calls: [
-          board(
-            "practice-board",
-            "### 迁移｜读地图\n\n- 抄下两段路的读数与单位。\n- 选一个共同单位，再计算相差多少。",
-          ),
+          board("practice-board", practiceHandout),
           call("map-problem", "pose_problem", {
             nodeId: "units",
             transferContext: "地图上两段路分别长 2 千米和 750 米。它们相差多少千米？",
@@ -116,10 +141,7 @@ function reply({ messages }: TranscriptContext): {
       text: "同一个数配上不同的单位，代表的长度就不同。把两个读数都写成米，或都写成千米，再比较它们。",
       calls: [
         phase("to-teach", "teach"),
-        board(
-          "unit-board",
-          "### 方法｜统一计量单位\n\n**先认单位，再比较数值。**\n\n换算关系：$1\\,\\mathrm{km}=1000\\,\\mathrm{m}$\n\n1. 给每个读数标上单位。\n2. 选定一个共同单位。\n3. 按题意比较或作差。",
-        ),
+        board("unit-board", unitHandout),
         call("unit-check", "ask_check", {
           nodeId: "units",
           questionType: "retrieval",

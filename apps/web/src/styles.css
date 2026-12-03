@@ -2,10 +2,10 @@
 
 @theme {
   /* Warm paper, ink and terracotta from the Studio classroom palette. */
-  --color-canvas: #f6f3ec;
-  --color-surface: #fbf9f4;
-  --color-recessed: #efece3;
-  --color-drawer: #f1ede4;
+  --color-canvas: #f4f0e7;
+  --color-surface: #fcfaf5;
+  --color-recessed: #efe9de;
+  --color-drawer: #f2ede3;
   --color-line: #ddd6c8;
   --color-rule: #e9e3d7;
   --color-ink: #1a1917;

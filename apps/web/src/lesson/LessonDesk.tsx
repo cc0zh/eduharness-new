@@ -1,6 +1,7 @@
 import {
   ArrowUp,
   BookOpenCheck,
+  Captions,
   CircleHelp,
   ClipboardList,
   Eye,
@@ -14,17 +15,9 @@ import {
 import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
 import { isHelpRequest } from "../../../../packages/core/src/hint-state.js";
 import type { Reveal, Turn } from "./api";
-import {
-  accent,
-  LessonText,
-  Modal,
-  outline,
-  PhaseRail,
-  primary,
-  Review,
-  Whiteboard,
-  XRayDrawer,
-} from "./DeskPanels";
+import { accent, Modal, outline, PhaseRail, primary, Review, XRayDrawer } from "./DeskPanels";
+import { Handout } from "./Handout";
+import { LessonText, SectionLabel } from "./LessonText";
 import { type Action, publicDesk } from "./timeline";
 import { useLesson } from "./useLesson";
 
@@ -49,7 +42,7 @@ function initialAuditOpen() {
 export function LessonDesk() {
   const lesson = useLesson();
   const { view, timeline, connection } = lesson;
-  const { board, prompts, questionsByMessage } = publicDesk(view);
+  const { pages, prompts, questionsByMessage, checkNodes } = publicDesk(view);
   const questionId = view?.pendingQuestion?.toolCallId;
   const level = view?.hintLevel ?? 0;
   const ready = connection === "ready" && !lesson.sending;
@@ -64,6 +57,15 @@ export function LessonDesk() {
   const feed = useRef<HTMLDivElement>(null);
   const followFeed = useRef(true);
   const text = draft.trim();
+  const opening = timeline.entries.find(
+    (entry) => entry.kind === "message" && entry.role === "user",
+  );
+  const latestSpeech = [...timeline.entries]
+    .reverse()
+    .find((entry) => entry.kind === "message" && entry.role === "assistant" && entry.text.trim());
+  const pending = view?.pendingQuestion;
+  const caption =
+    lesson.snapshot?.text || (latestSpeech?.kind === "message" ? latestSpeech.text : undefined);
   const needsHelp = !!questionId && (isHelpRequest(text) || askedForHelp === questionId);
   const canReveal = !!questionId && view?.canReveal === true;
   const status =
@@ -148,26 +150,13 @@ export function LessonDesk() {
   }
 
   return (
-    <div className="mx-auto flex min-h-dvh max-w-[110rem] flex-col gap-3 px-3 pb-3 sm:px-5 sm:pb-5 lg:h-dvh lg:overflow-hidden lg:px-6">
-      <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-b border-line py-3.5 sm:py-4">
-        <div className="flex items-center gap-3">
-          <div
-            aria-hidden="true"
-            className="grid size-10 place-items-center rounded-xl bg-ink text-surface"
-          >
-            <BookOpenCheck size={20} />
-          </div>
-          <div>
-            <h1 className="font-serif text-[21px] leading-tight font-bold tracking-tight">
-              EduHarness<span className="ml-2 text-accent">课桌</span>
-            </h1>
-            <p className="text-[13px] text-muted">先思考，再看答案</p>
-          </div>
+    <div className="mx-auto flex min-h-dvh max-w-[100rem] flex-col px-3 pb-3 sm:px-6 sm:pb-6 lg:h-dvh lg:overflow-hidden lg:px-8">
+      <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-line py-2.5 sm:py-3">
+        <div className="flex items-center gap-2 font-serif text-base font-bold tracking-tight sm:text-lg">
+          <BookOpenCheck aria-hidden="true" size={18} className="text-accent" /> EduHarness
+          <span className="hidden text-muted sm:inline">课桌</span>
         </div>
-        <nav aria-label="课堂进度" className="order-last w-full sm:order-none sm:w-auto">
-          <PhaseRail phase={view?.phase ?? "probe"} />
-        </nav>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
           <button type="button" className={outline} onClick={() => setDialog("review")}>
             <ClipboardList size={16} aria-hidden="true" /> 本课复盘
           </button>
@@ -176,7 +165,7 @@ export function LessonDesk() {
             aria-expanded={auditOpen}
             aria-haspopup="dialog"
             aria-controls={auditOpen ? "x-ray" : undefined}
-            className={outline}
+            className={`${outline} ${auditOpen ? "bg-accent-soft text-accent" : ""}`}
             onClick={() => toggleAudit(!auditOpen)}
           >
             <ScanLine size={16} aria-hidden="true" /> 审计视图
@@ -184,9 +173,29 @@ export function LessonDesk() {
         </div>
       </header>
 
+      <div className="flex min-w-0 flex-wrap items-end justify-between gap-x-6 gap-y-3 py-4 sm:pt-5 sm:pb-5">
+        <div className="min-w-0 flex-1 basis-88 space-y-1">
+          <h1 className="line-clamp-2 font-serif text-[22px] leading-tight font-bold tracking-tight wrap-anywhere sm:text-[28px]">
+            {opening?.kind === "message" ? opening.text : "一对一课堂"}
+          </h1>
+          <p className="text-[13px] leading-relaxed text-muted">
+            从你的问题出发，用讲义整理方法，在练习中验证理解。
+          </p>
+        </div>
+        <nav aria-label="课堂进度" className="min-w-0">
+          <PhaseRail
+            phase={view?.phase ?? "probe"}
+            checkNodes={checkNodes}
+            timeline={timeline}
+            view={view}
+            settled={connection === "ready"}
+          />
+        </nav>
+      </div>
+
       <nav
         aria-label="课桌区域"
-        className="flex gap-4 px-1 text-[13px] font-semibold text-secondary lg:hidden"
+        className="mb-3 flex gap-4 px-1 text-[13px] font-semibold text-secondary lg:hidden"
       >
         <a href="#dialogue" className="underline decoration-line underline-offset-4">
           对话
@@ -196,11 +205,11 @@ export function LessonDesk() {
         </a>
       </nav>
 
-      <main className="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.14fr)] xl:gap-4">
+      <main className="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(23rem,0.72fr)_minmax(0,1fr)] xl:gap-5">
         <section
           id="dialogue"
           aria-labelledby="dialogue-title"
-          className="flex min-h-0 min-w-0 scroll-mt-3 flex-col overflow-hidden rounded-2xl border border-line bg-surface"
+          className="flex min-h-0 min-w-0 scroll-mt-3 flex-col overflow-hidden rounded-xl border border-line bg-surface/70 shadow-xs"
         >
           <div className="flex items-start justify-between gap-2 border-b border-rule px-5 py-4">
             <div>
@@ -231,7 +240,7 @@ export function LessonDesk() {
               const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
               followFeed.current = scrollHeight - scrollTop - clientHeight < 60;
             }}
-            className="min-h-40 max-h-[min(28rem,37dvh)] flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-5 lg:max-h-none"
+            className="min-h-36 max-h-[min(25rem,19dvh)] flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-4 sm:max-h-[min(25rem,32dvh)] sm:px-5 sm:py-5 lg:max-h-none"
           >
             {timeline.entries.length === 0 && connection === "ready" && (
               <div className="max-w-sm space-y-2 border-l-2 border-accent/55 pl-4">
@@ -283,100 +292,120 @@ export function LessonDesk() {
             {lesson.snapshot?.text && <Message speaker="assistant" text={lesson.snapshot.text} />}
           </div>
 
-          <div className="space-y-3 border-t border-rule p-4 sm:p-5">
-            {lesson.error && (
-              <div
-                role="alert"
-                className="flex flex-wrap items-center gap-2 rounded-lg bg-accent-soft p-2.5 text-[13px] text-accent"
-              >
-                <p className="grow">{lesson.error}</p>
-                {connection === "offline" &&
-                  (lesson.missing ? (
-                    <button type="button" className={outline} onClick={lesson.resetMissing}>
-                      开始新课
-                    </button>
-                  ) : (
-                    <button type="button" className={outline} onClick={lesson.reconnect}>
-                      <RotateCw size={14} aria-hidden="true" /> 重新连接
-                    </button>
-                  ))}
-              </div>
-            )}
-            {questionId && (
-              <div
-                className={`space-y-2 rounded-xl border p-3 ${needsHelp ? "border-accent/55 bg-accent-soft" : "border-line bg-canvas"}`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-1.5 text-[13px]">
-                  <strong className="flex items-center gap-1.5 text-secondary">
-                    <Lightbulb size={15} aria-hidden="true" className="text-accent" /> 提示 {level}{" "}
-                    / 3
-                  </strong>
-                  <span className="text-muted">{steps[level]}</span>
+          <div className="shrink-0 p-2.5 sm:p-3.5">
+            <section
+              aria-label="课堂字幕与作答"
+              className="space-y-3 rounded-xl border border-line bg-surface px-3 py-3 shadow-sm sm:px-4"
+            >
+              <div className="space-y-1.5 border-b border-rule pb-2.5">
+                <div className="flex items-center gap-2">
+                  <Captions aria-hidden="true" size={16} className="text-accent" />
+                  <SectionLabel>{pending ? "当前题目" : "课堂字幕"}</SectionLabel>
                 </div>
-                <ol aria-label="提示台阶" className="grid grid-cols-3 gap-1.5">
-                  {[1, 2, 3].map((step) => (
-                    <li
-                      key={step}
-                      aria-label={`第 ${step} 级`}
-                      aria-current={step === level ? "step" : undefined}
-                      className={`h-1.5 rounded-full ${step <= level ? "bg-accent" : "bg-line"}`}
-                    />
-                  ))}
-                </ol>
-                {needsHelp && (
-                  <p className="text-[13px] leading-relaxed font-medium text-accent">
-                    {canReveal
-                      ? "想直接看答案？请在这里主动打开解析，老师不会在对话里代答。"
-                      : "想直接看答案？先走提示台阶，到第 3 级可主动打开解析。"}
+                {pending || caption ? (
+                  <div className="line-clamp-2 text-[15px] leading-relaxed text-secondary">
+                    <LessonText text={pending?.prompt ?? caption ?? ""} />
+                  </div>
+                ) : (
+                  <p className="text-[15px] leading-relaxed text-muted">
+                    老师的最新提示会显示在这里。
                   </p>
                 )}
-                <button
-                  type="button"
-                  className={canReveal ? `${accent} w-full` : outline}
-                  disabled={!ready || (!canReveal && level === 3)}
-                  onClick={canReveal ? openReveal : askHint}
+              </div>
+              {lesson.error && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center gap-2 rounded-lg bg-accent-soft p-2.5 text-[13px] text-accent"
                 >
-                  {canReveal ? (
-                    <Eye size={15} aria-hidden="true" />
-                  ) : (
-                    <Lightbulb size={15} aria-hidden="true" />
+                  <p className="grow">{lesson.error}</p>
+                  {connection === "offline" &&
+                    (lesson.missing ? (
+                      <button type="button" className={outline} onClick={lesson.resetMissing}>
+                        开始新课
+                      </button>
+                    ) : (
+                      <button type="button" className={outline} onClick={lesson.reconnect}>
+                        <RotateCw size={14} aria-hidden="true" /> 重新连接
+                      </button>
+                    ))}
+                </div>
+              )}
+              {questionId && (
+                <div
+                  className={`space-y-2 rounded-xl border p-3 ${needsHelp ? "border-accent/55 bg-accent-soft" : "border-line bg-canvas"}`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[13px]">
+                    <strong className="flex items-center gap-1.5 text-secondary">
+                      <Lightbulb size={15} aria-hidden="true" className="text-accent" /> 提示{" "}
+                      {level} / 3
+                    </strong>
+                    <span className="text-muted">{steps[level]}</span>
+                  </div>
+                  <ol aria-label="提示台阶" className="grid grid-cols-3 gap-1.5">
+                    {[1, 2, 3].map((step) => (
+                      <li
+                        key={step}
+                        aria-label={`第 ${step} 级`}
+                        aria-current={step === level ? "step" : undefined}
+                        className={`h-1.5 rounded-full ${step <= level ? "bg-accent" : "bg-line"}`}
+                      />
+                    ))}
+                  </ol>
+                  {needsHelp && (
+                    <p className="text-[13px] leading-relaxed font-medium text-accent">
+                      {canReveal
+                        ? "想直接看答案？请在这里主动打开解析，老师不会在对话里代答。"
+                        : "想直接看答案？先走提示台阶，到第 3 级可主动打开解析。"}
+                    </p>
                   )}
-                  {canReveal ? (view?.revealedAt != null ? "重看解析" : "看解析") : "给点提示"}
-                </button>
-              </div>
-            )}
-            <form className="space-y-2" onSubmit={(event) => void send(event)}>
-              <label htmlFor="lesson-input" className="text-[13px] font-semibold text-secondary">
-                {questionId ? "你的作答" : "给老师留言"}
-              </label>
-              <div className="flex items-end gap-2 rounded-xl border border-line bg-white/55 p-2 focus-within:border-accent/65">
-                <textarea
-                  id="lesson-input"
-                  ref={composer}
-                  value={draft}
-                  onChange={(event) => setDraft(event.target.value)}
-                  rows={2}
-                  placeholder={
-                    questionId
-                      ? "写下你的答案，也可以告诉老师你卡在哪。"
-                      : "例如：我想学怎么比较不同单位的读数。"
-                  }
-                  className="max-h-40 min-w-0 flex-1 resize-y rounded-md px-2 py-1.5 text-[15px] leading-relaxed placeholder:text-muted"
-                />
-                <button
-                  type="submit"
-                  disabled={!ready || !text}
-                  className={`${primary} shrink-0 px-3`}
-                >
-                  <ArrowUp aria-hidden="true" size={16} />{" "}
-                  {questionId && !isHelpRequest(text) ? "提交" : "发送"}
-                </button>
-              </div>
-            </form>
+                  <button
+                    type="button"
+                    className={canReveal ? `${accent} w-full` : outline}
+                    disabled={!ready || (!canReveal && level === 3)}
+                    onClick={canReveal ? openReveal : askHint}
+                  >
+                    {canReveal ? (
+                      <Eye size={15} aria-hidden="true" />
+                    ) : (
+                      <Lightbulb size={15} aria-hidden="true" />
+                    )}
+                    {canReveal ? (view?.revealedAt != null ? "重看解析" : "看解析") : "给点提示"}
+                  </button>
+                </div>
+              )}
+              <form className="space-y-2" onSubmit={(event) => void send(event)}>
+                <label htmlFor="lesson-input" className="text-[13px] font-semibold text-secondary">
+                  {questionId ? "你的作答" : "给老师留言"}
+                </label>
+                <div className="flex items-end gap-2 rounded-xl border border-line bg-white/55 p-2 focus-within:border-accent/65">
+                  <textarea
+                    id="lesson-input"
+                    ref={composer}
+                    value={draft}
+                    onChange={(event) => setDraft(event.target.value)}
+                    rows={2}
+                    placeholder={
+                      questionId
+                        ? "写下你的答案，也可以告诉老师你卡在哪。"
+                        : "例如：我想学怎么比较不同单位的读数。"
+                    }
+                    className="max-h-40 min-w-0 flex-1 resize-y rounded-md px-2 py-1.5 text-[15px] leading-relaxed placeholder:text-muted"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!ready || !text}
+                    className={`${primary} shrink-0 px-3`}
+                  >
+                    <ArrowUp aria-hidden="true" size={16} />{" "}
+                    {questionId && !isHelpRequest(text) ? "提交" : "发送"}
+                  </button>
+                </div>
+              </form>
+            </section>
           </div>
         </section>
 
-        <Whiteboard board={board} />
+        <Handout pages={pages} />
       </main>
 
       {auditOpen && <XRayDrawer view={view} timeline={timeline} close={() => toggleAudit(false)} />}
@@ -446,7 +475,7 @@ export function LessonDesk() {
 function Message({ speaker, text }: { speaker: "user" | "assistant"; text: string }) {
   return (
     <article
-      className={`max-w-[96%] space-y-1 rounded-xl px-3.5 py-3 leading-relaxed ${speaker === "user" ? "ml-auto bg-recessed" : "border border-rule bg-canvas/55"}`}
+      className={`max-w-[96%] space-y-1 rounded-lg px-3.5 py-2.5 leading-relaxed ${speaker === "user" ? "ml-auto bg-recessed" : "border-l-2 border-line bg-surface/70"}`}
     >
       <h3
         className={`text-[13px] font-bold ${speaker === "assistant" ? "text-accent" : "text-secondary"}`}

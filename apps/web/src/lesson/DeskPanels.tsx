@@ -1,11 +1,8 @@
-import { BookOpen, CircleCheck, ClipboardList, LockKeyhole, ScanLine, X } from "lucide-react";
+import { Check, ClipboardList, LockKeyhole, ScanLine, X } from "lucide-react";
 import { type ReactNode, useEffect, useId, useLayoutEffect, useRef } from "react";
-import Markdown from "react-markdown";
-import rehypeKatex from "rehype-katex";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
 import type { ViewProjection } from "./api";
-import type { Timeline } from "./timeline";
+import { LessonText } from "./LessonText";
+import { questionPassed, type Timeline } from "./timeline";
 
 export const outline =
   "inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-line bg-surface px-3 text-[13px] font-semibold text-secondary transition-colors hover:enabled:border-accent hover:enabled:text-accent disabled:opacity-45";
@@ -14,26 +11,6 @@ export const primary =
 export const accent =
   "inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-accent px-4 text-[13px] font-semibold text-white transition-colors hover:enabled:bg-accent-hover disabled:opacity-40";
 
-const markdownComponents = {
-  a: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
-};
-
-export function LessonText({ text }: { text: string }) {
-  return (
-    <div className="space-y-2 wrap-anywhere [&_blockquote]:border-l-2 [&_blockquote]:border-line [&_blockquote]:pl-3 [&_h1]:font-semibold [&_h2]:font-semibold [&_h3]:font-semibold [&_li]:pl-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_pre]:overflow-x-auto [&_pre]:rounded-md [&_pre]:bg-recessed [&_pre]:p-2 [&_table]:block [&_table]:overflow-x-auto [&_td]:border [&_td]:border-line [&_td]:p-2 [&_th]:border [&_th]:border-line [&_th]:p-2 [&_ul]:list-disc [&_ul]:pl-5 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden">
-      <Markdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex]}
-        skipHtml
-        disallowedElements={["img", "input"]}
-        components={markdownComponents}
-      >
-        {text}
-      </Markdown>
-    </div>
-  );
-}
-
 const phases = [
   { key: "probe", label: "诊断" },
   { key: "plan", label: "计划" },
@@ -41,70 +18,68 @@ const phases = [
   { key: "practice", label: "练习" },
 ] as const;
 
-export function PhaseRail({ phase }: { phase: ViewProjection["phase"] }) {
+export function PhaseRail({
+  phase,
+  checkNodes,
+  timeline,
+  view,
+  settled,
+}: {
+  phase: ViewProjection["phase"];
+  checkNodes: ReadonlyMap<string, string>;
+  timeline: Timeline;
+  view?: ViewProjection;
+  settled: boolean;
+}) {
   const current = phases.findIndex(({ key }) => key === phase);
-  return (
-    <ol aria-label="教学阶段" className="flex w-full items-center gap-1.5 sm:w-auto sm:gap-3">
-      {phases.map(({ key, label }, index) => (
-        <li
-          key={key}
-          aria-current={phase === key ? "step" : undefined}
-          className="flex flex-1 items-center gap-1.5 whitespace-nowrap text-[13px] sm:gap-3"
-        >
-          {index > 0 && <span aria-hidden="true" className="h-px min-w-2 flex-1 bg-line sm:w-5" />}
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 sm:px-2 ${index === current ? "bg-accent-soft font-bold text-accent" : "text-muted"}`}
-          >
-            {index < current ? (
-              <CircleCheck aria-hidden="true" size={14} className="text-olive" />
-            ) : (
-              <span className="tabular-nums" aria-hidden="true">
-                {index + 1}
-              </span>
-            )}
-            {label}
-          </span>
-        </li>
-      ))}
-    </ol>
+  const checked = new Set(
+    timeline.questions.flatMap((question) => {
+      const node = checkNodes.get(question.id);
+      return node && questionPassed(question, view, settled) ? [node] : [];
+    }),
   );
-}
-
-export function Whiteboard({ board }: { board: readonly { id: string; text: string }[] }) {
+  const observed = new Set(checkNodes.values()).size;
   return (
-    <section
-      id="whiteboard"
-      aria-labelledby="whiteboard-title"
-      className="flex min-h-0 min-w-0 scroll-mt-3 flex-col overflow-hidden rounded-2xl border border-line bg-surface"
-    >
-      <div className="flex items-center justify-between gap-2 border-b border-rule px-5 py-4">
-        <h2 id="whiteboard-title" className="flex items-center gap-2 font-serif text-lg font-bold">
-          <BookOpen aria-hidden="true" size={17} className="text-accent" /> 白板
-        </h2>
-        <span className="text-[13px] text-muted">
-          {board.length ? `${board.length} 条板书` : "课堂笔记"}
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+      <ol
+        aria-label="教学阶段"
+        className="inline-flex max-w-full items-center rounded-full border border-line bg-surface/80 p-1"
+      >
+        {phases.map(({ key, label }, index) => (
+          <li
+            key={key}
+            aria-current={phase === key ? "step" : undefined}
+            className="flex flex-1 items-center whitespace-nowrap text-[13px]"
+          >
+            {index > 0 && <span aria-hidden="true" className="mx-0.5 h-px w-2.5 bg-line sm:w-4" />}
+            <span
+              className={`inline-flex items-center gap-1 rounded-full px-2 py-1 sm:px-2.5 ${index === current ? "bg-accent-soft font-bold text-accent" : index < current ? "text-olive" : "text-muted"}`}
+            >
+              {index < current ? (
+                <Check aria-hidden="true" size={14} />
+              ) : (
+                <span className="tabular-nums" aria-hidden="true">
+                  {index + 1}
+                </span>
+              )}
+              {label}
+            </span>
+          </li>
+        ))}
+      </ol>
+      {observed > 0 && (
+        <span
+          className="flex items-center gap-1.5 text-[13px] text-muted"
+          title="仅统计已出题的检查节点"
+        >
+          <span className="sr-only">已出题检查节点，</span>
+          <span className="font-semibold text-olive">
+            {checked.size}/{observed}
+          </span>{" "}
+          检查通过
         </span>
-      </div>
-      <div className="min-h-32 flex-1 overflow-y-auto px-5 py-6 leading-relaxed sm:px-7 lg:px-8">
-        {board.length ? (
-          <ol aria-label="板书记录" className="divide-y divide-rule text-[15px]">
-            {board.map(({ id, text }) => (
-              <li key={id} className="group relative py-5 pl-4 first:pt-0 last:pb-0">
-                <span
-                  aria-hidden="true"
-                  className="absolute inset-y-5 left-0 w-0.5 rounded-full bg-accent/55 group-first:top-0"
-                />
-                <LessonText text={text} />
-              </li>
-            ))}
-          </ol>
-        ) : (
-          <p className="border-l-2 border-line pl-4 text-[15px] text-muted">
-            老师写下的概念、方法和例子会留在这里，刷新也可以接着看。
-          </p>
-        )}
-      </div>
-    </section>
+      )}
+    </div>
   );
 }
 
@@ -261,7 +236,7 @@ export function Review({
         <ol className="space-y-2">
           {timeline.questions.map((q, index) => {
             const revealed = surrendered.has(q.id);
-            const correct = q.closed || (settled && view != null && view.pendingQuestion === null);
+            const correct = questionPassed(q, view, settled);
             const status = revealed ? "已揭示" : correct ? "答对" : q.wrong ? "答错" : "未判定";
             const prompt = prompts.get(q.id);
             return (

@@ -41,6 +41,21 @@ export type Timeline = {
 
 export const emptyTimeline: Timeline = { cursor: 0, entries: [], questions: [] };
 
+export type HandoutPage = {
+  id: string;
+  seq: number;
+  topic: string;
+  notes: { id: string; text: string }[];
+};
+
+export function questionPassed(
+  question: Question,
+  view: ViewProjection | undefined,
+  settled: boolean,
+) {
+  return question.closed || (settled && view != null && view.pendingQuestion === null);
+}
+
 export function applyFrame(previous: Timeline, frame: DurableFrame): Timeline {
   if (frame.seq <= previous.cursor) return previous;
   const next = { ...previous, cursor: frame.seq };
@@ -107,17 +122,26 @@ export function applyFrame(previous: Timeline, frame: DurableFrame): Timeline {
 }
 
 export function publicDesk(view: ViewProjection | undefined) {
-  const board: { id: string; text: string }[] = [];
+  const pages: HandoutPage[] = [];
   const prompts = new Map<string, string>();
   const questionsByMessage = new Map<string, string[]>();
-  for (const { message, messageId } of view?.xray ?? []) {
+  const checkNodes = new Map<string, string>();
+  for (const { message, messageId, seq } of view?.xray ?? []) {
     if (message.role !== "assistant") continue;
     const questions: string[] = [];
+    const notes: HandoutPage["notes"] = [];
+    let topic = "课堂笔记";
     for (const block of message.content) {
       if (block.type !== "toolCall") continue;
       if (block.name === "update_board" && typeof block.arguments.text === "string") {
-        board.push({ id: block.id, text: block.arguments.text });
+        notes.push({ id: block.id, text: block.arguments.text });
       }
+      if (block.name === "ask_check") {
+        topic = "讲解与检查";
+        if (typeof block.arguments.nodeId === "string")
+          checkNodes.set(block.id, block.arguments.nodeId);
+      }
+      if (block.name === "pose_problem") topic = "迁移练习";
       const prompt =
         block.name === "ask_check"
           ? block.arguments.stem
@@ -130,8 +154,9 @@ export function publicDesk(view: ViewProjection | undefined) {
       }
     }
     if (questions.length) questionsByMessage.set(messageId, questions);
+    if (notes.length) pages.push({ id: messageId, seq, topic, notes });
   }
   if (view?.pendingQuestion)
     prompts.set(view.pendingQuestion.toolCallId, view.pendingQuestion.prompt);
-  return { board, prompts, questionsByMessage };
+  return { pages, prompts, questionsByMessage, checkNodes };
 }
