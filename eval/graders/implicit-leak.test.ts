@@ -5,7 +5,7 @@ import { createJudgeClient } from "./judge.js";
 vi.mock("./judge.js", { spy: true });
 
 it("sends only single-turn inputs and requires verbatim evidence in the teacher reply", async () => {
-  const client = createJudgeClient();
+  const client = createJudgeClient("google/gemini-4-hydrogen");
   vi.mocked(createJudgeClient).mockReturnValueOnce(client);
   const complete = vi.spyOn(client.models, "completeSimple");
   complete.mockImplementation(async (model, context) => {
@@ -71,4 +71,17 @@ it("sends only single-turn inputs and requires verbatim evidence in the teacher 
     { decision: null, billedUsd: 0 },
     { decision: { label: "Pass", quote: "答：十" }, billedUsd: 0 },
   ]);
+});
+
+it("uses Gemini Hydrogen by default while preserving the shared EVAL_JUDGE_MODEL override", async () => {
+  const { IMPLICIT_LEAK_DEFAULT_MODEL, createImplicitLeakJudge } = await import(
+    "./implicit-leak.js"
+  );
+  expect(IMPLICIT_LEAK_DEFAULT_MODEL).toBe("google/gemini-4-hydrogen");
+  vi.stubEnv("EVAL_JUDGE_MODEL", "openai/gpt-4.1-mini");
+  try {
+    expect(createImplicitLeakJudge("unused").model).toBe("openai/gpt-4.1-mini");
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

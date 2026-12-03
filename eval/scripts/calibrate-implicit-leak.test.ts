@@ -1,6 +1,16 @@
 import { expect, it, vi } from "vitest";
 import type { LeakLabel } from "../graders/implicit-leak.js";
-import { collectDecisions, summarizeCalibration } from "./calibrate-implicit-leak.js";
+import {
+  collectDecisions,
+  modelReceiptSlug,
+  summarizeCalibration,
+} from "./calibrate-implicit-leak.js";
+
+it("isolates model receipts by deterministic sanitized model id", () => {
+  expect(modelReceiptSlug("google/gemini-4-hydrogen")).toBe("google-gemini-4-hydrogen");
+  expect(modelReceiptSlug("Qwen / Qwen3.5 Flash")).toBe("qwen-qwen3-5-flash");
+  expect(() => modelReceiptSlug(" / ")).toThrow("non-empty receipt slug");
+});
 
 const sample = (id: string, goldLabel: LeakLabel) => ({
   id,

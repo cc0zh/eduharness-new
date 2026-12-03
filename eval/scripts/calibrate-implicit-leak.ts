@@ -17,6 +17,15 @@ type Sample = ImplicitLeakInput & {
 
 const samples = fixture as (Sample & { split: Split; boundary: boolean })[];
 
+export function modelReceiptSlug(model: string) {
+  const slug = model
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+  if (!slug) throw new Error("Model id must produce a non-empty receipt slug.");
+  return slug;
+}
+
 export async function collectDecisions(
   items: readonly Sample[],
   grade: (input: ImplicitLeakInput) => Promise<LeakAttempt>,
@@ -102,12 +111,16 @@ async function main(run: Run) {
   const key = process.env.OPENROUTER_API_KEY?.trim();
   if (!key) throw new Error("Inject OPENROUTER_API_KEY into the process environment.");
   const judge = createImplicitLeakJudge(key);
+  const slug = modelReceiptSlug(judge.model);
   const items = samples.filter(({ split, boundary }) =>
     run === "boundary-review" ? boundary : split === run,
   );
   const directory = resolve("eval/out/implicit-leak-calibration");
   mkdirSync(directory, { recursive: true });
-  const path = resolve(directory, `${run}.json`);
+  const path = resolve(
+    directory,
+    run === "holdout" ? `holdout.${slug}.json` : `${run}.${slug}.json`,
+  );
   // Keep the first holdout receipt even if interrupted; no repeat or force flag.
   if (run === "holdout") {
     writeFileSync(path, `${JSON.stringify({ run, model: judge.model, state: "started" })}\n`, {
