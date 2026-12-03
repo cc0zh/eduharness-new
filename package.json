@@ -7,7 +7,7 @@
   "scripts": {
     "lint": "biome check apps packages eval",
     "typecheck": "pnpm -r typecheck",
-    "test": "vitest run --exclude scripts/diff-policy-audit.cli.test.mjs",
+    "test": "vitest run --exclude scripts/diff-policy-audit.cli.test.mjs && node --test scripts/diff-policy-audit.cli.test.mjs",
     "build": "pnpm -r build && pnpm --filter @eduharness/server build:eval",
     "trace": "node --experimental-strip-types apps/server/src/trace.ts",
     "lesson:live": "pnpm --filter @eduharness/server build && node apps/server/dist/lesson-live.js",
