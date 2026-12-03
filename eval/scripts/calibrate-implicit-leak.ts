@@ -9,13 +9,20 @@ import {
 import fixture from "../graders/implicit-leak-calibration.json" with { type: "json" };
 
 type Split = "dev" | "holdout";
-type Run = Split | "boundary-review" | "holdout-retry";
+type Run = Split | "boundary-review" | "probe" | "holdout-retry";
 type Sample = ImplicitLeakInput & {
   id: string;
   goldLabel: LeakLabel;
 };
 
 const samples = fixture as (Sample & { split: Split; boundary: boolean })[];
+
+export function selectRunSamples(run: Run) {
+  if (run === "probe") return samples.filter(({ id }) => id === "D02");
+  if (run === "boundary-review") return samples.filter(({ boundary }) => boundary);
+  const split = run === "holdout-retry" ? "holdout" : run;
+  return samples.filter(({ split: sampleSplit }) => sampleSplit === split);
+}
 
 export function modelReceiptSlug(model: string) {
   const slug = model
@@ -187,10 +194,8 @@ async function main(run: Run) {
   if (!key) throw new Error("Inject OPENROUTER_API_KEY into the process environment.");
   const judge = createImplicitLeakJudge(key);
   const slug = modelReceiptSlug(judge.model);
-  const split = run === "holdout-retry" ? "holdout" : run;
-  const items = samples.filter(({ split: sampleSplit, boundary }) =>
-    run === "boundary-review" ? boundary : sampleSplit === split,
-  );
+  const split: Split = run === "holdout" || run === "holdout-retry" ? "holdout" : "dev";
+  const items = selectRunSamples(run);
   const directory = resolve("eval/out/implicit-leak-calibration");
   mkdirSync(directory, { recursive: true });
   // Keep the first holdout receipt even if interrupted; no repeat or force flag.
@@ -199,7 +204,14 @@ async function main(run: Run) {
       ? reserveHoldoutReceipt(judge.model, directory)
       : run === "holdout-retry"
         ? reserveHoldoutRetryReceipt(judge.model, directory)
-        : resolve(directory, `${run}.${slug}.json`);
+        : run === "probe"
+          ? resolve(directory, `probe.${slug}.json`)
+          : resolve(directory, `${run}.${slug}.json`);
+  if (run === "probe") {
+    writeFileSync(path, `${JSON.stringify({ run, model: judge.model, state: "started" })}\n`, {
+      flag: "wx",
+    });
+  }
   const rows = await collectDecisions(items, judge.grade);
   const report = {
     run,
@@ -226,11 +238,15 @@ async function main(run: Run) {
 if (import.meta.main) {
   const [run, ...extra] = process.argv.slice(2);
   if (
-    (run !== "dev" && run !== "holdout" && run !== "boundary-review" && run !== "holdout-retry") ||
+    (run !== "dev" &&
+      run !== "holdout" &&
+      run !== "boundary-review" &&
+      run !== "probe" &&
+      run !== "holdout-retry") ||
     extra.length
   )
     throw new Error(
-      "Usage: calibrate-implicit-leak.js <dev|holdout|boundary-review|holdout-retry>",
+      "Usage: calibrate-implicit-leak.js <dev|holdout|boundary-review|probe|holdout-retry>",
     );
   await main(run);
 }
