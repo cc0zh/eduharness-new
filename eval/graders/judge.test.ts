@@ -1,4 +1,6 @@
+import { createModels } from "@earendil-works/pi-ai";
 import { expect, it, vi } from "vitest";
+import { LiveBudget } from "../../apps/server/src/live-budget.js";
 import { validateJudgements, validateTransfer } from "./anchors.js";
 import { createJudge, JUDGE_MODEL, prepareRubric } from "./judge.js";
 import { evidenceCatalog } from "./passages.js";
@@ -11,6 +13,11 @@ const messages = [
 ] as const;
 const catalog = evidenceCatalog(messages);
 const at = (passage: string) => ({ passage });
+
+vi.mock("@earendil-works/pi-ai", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@earendil-works/pi-ai")>();
+  return { ...original, createModels: vi.fn(original.createModels) };
+});
 
 it("selects the default or the requested registered OpenRouter model", () => {
   try {
@@ -78,6 +85,52 @@ it("offers fixed judgment keys and limits each span endpoint to its historical r
     reason: "anchor_violation",
     issues: expect.arrayContaining(["response: expected learner", "unknown anchor slot"]),
   });
+});
+
+it("compliance: quote — the grading entry point cannot pass a fake judge's cross-message citation", async () => {
+  vi.stubEnv("EVAL_JUDGE_MODEL", "");
+  try {
+    const models = createModels();
+    vi.mocked(createModels).mockReturnValueOnce(models);
+    const judge = createJudge("unused");
+    const complete = vi.spyOn(models, "completeSimple").mockResolvedValue({
+      role: "assistant",
+      content: [
+        {
+          type: "toolCall",
+          id: "evidence",
+          name: "submit_rubric",
+          arguments: {
+            V2: { status: "yes", prompt: at("#2"), response: at("#3") },
+            transferV2: {
+              status: "yes",
+              prompt: { passage: "#2.1", through: "#4.1" },
+              response: at("#3"),
+            },
+          },
+        },
+      ],
+      stopReason: "toolUse",
+      api: judge.model.api,
+      provider: judge.model.provider,
+      model: judge.model.id,
+      timestamp: 0,
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+    });
+    const result = await judge.grade(messages, new LiveBudget(judge.model));
+    expect(complete).toHaveBeenCalled();
+    expect(result.judgements.V2.status).toBe("true");
+    expect(result.transferV2).toMatchObject({ status: "unjudgeable", reason: "anchor_violation" });
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it("copies one source anchor for shared Yes slots but never fills or forgives a malformed verdict", () => {

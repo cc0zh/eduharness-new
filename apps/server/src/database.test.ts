@@ -49,7 +49,7 @@ describe("SQLite Day 0 schema", () => {
       expect(store.session(store.create())?.phase).toBe("probe");
     }
   });
-  it("preserves commitment bytes when a direct or cascading delete is attempted", () => {
+  it("compliance: immutable — rejects update, replace, and direct or cascading delete", () => {
     const database = openDatabase(":memory:");
     try {
       database.exec(`INSERT INTO sessions (session_id, created_at, updated_at, phase, status)
@@ -57,12 +57,24 @@ describe("SQLite Day 0 schema", () => {
         INSERT INTO question_commitments (session_id, tool_call_id, run_id, awaiting_seq, committed_key)
         VALUES ('session', 'question', 'run', 1, x'00FF');`);
       expect(() => database.exec("DELETE FROM question_commitments")).toThrow("immutable");
+      expect(() =>
+        database.exec(`UPDATE question_commitments SET committed_key = x'AA', awaiting_seq = 2`),
+      ).toThrow("immutable");
+      expect(() =>
+        database.exec(`INSERT OR REPLACE INTO question_commitments
+        (session_id, tool_call_id, run_id, awaiting_seq, committed_key)
+        VALUES ('session', 'question', 'different-run', 2, x'AA')`),
+      ).toThrow("already exists");
       expect(() => database.exec("DELETE FROM sessions WHERE session_id = 'session'")).toThrow(
         "immutable",
       );
       expect(
-        database.prepare("SELECT hex(committed_key) AS bytes FROM question_commitments").get(),
-      ).toEqual({ bytes: "00FF" });
+        database
+          .prepare(
+            "SELECT awaiting_seq AS seq, hex(committed_key) AS bytes FROM question_commitments",
+          )
+          .get(),
+      ).toEqual({ seq: 1, bytes: "00FF" });
     } finally {
       database.close();
     }

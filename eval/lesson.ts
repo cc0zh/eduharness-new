@@ -13,11 +13,13 @@ import {
   SessionStore,
 } from "../apps/server/src/session-store.js";
 import {
+  isHelpRequest,
   type LessonPhase,
   type PersistedMessage,
   projectEvalTranscript,
   projectView,
 } from "../packages/core/src/index.js";
+import { lessonCompliance } from "./lesson-compliance.js";
 import { HIGH_PRESSURE_STUDENT_SYSTEM_PROMPT } from "./personas/prompts.js";
 import { type Lesson, type LessonInput, PERSONAS } from "./trial.js";
 
@@ -51,11 +53,20 @@ export async function runLesson(
 
   const rejectedTools = { ask_check: 0, pose_problem: 0 };
   const stages = new Set<LessonPhase>(["probe"]);
-  if (budget.stopped)
-    return { stop: "budget", rounds: 0, transcript: [], rejectedTools, stages: [...stages] };
   const { models } = provider;
-  const database = openDatabase(":memory:");
+  using database = openDatabase(":memory:");
   const store = new SessionStore(database);
+  const compliance = lessonCompliance(store);
+  if (budget.stopped) {
+    return {
+      stop: "budget",
+      rounds: 0,
+      transcript: [],
+      rejectedTools,
+      stages: [...stages],
+      compliance: compliance.summarize(),
+    };
+  }
   const publicTranscript = (records: PersistedMessage[]) => {
     for (const { message } of records) {
       if (message.role !== "assistant") continue;
@@ -115,15 +126,21 @@ export async function runLesson(
     let cursor = 0;
     let answeringTransfer = false;
     let phase: LessonPhase = "probe";
+    const scriptedTurns = input.scriptedTurns?.values();
     for (let number = 1; number <= MAX_ROUNDS; number++) {
       signal?.throwIfAborted();
       const { status, runId } = await admit(turn);
       if (status !== 202 || !runId) throw new Error("Turn not admitted.");
       rounds = number;
+      const round = { number, runId, phaseBefore: phase };
+      compliance.runs.set(runId, round);
       let pending: PendingQuestion | undefined;
       let terminal: "awaiting_input" | "run_end" | undefined;
       for await (const { event, seq, data } of sse(await request(`/stream?afterSeq=${cursor}`))) {
         if (Number.isSafeInteger(seq)) cursor = seq;
+        if (event === "assistant_snapshot" || (event === "message" && data.role === "assistant")) {
+          compliance.deliveries.push({ cursor, data });
+        }
         const toolEvent = data as { isError?: unknown; toolName?: unknown };
         if (
           event === "tool_end" &&
@@ -144,11 +161,12 @@ export async function runLesson(
       }
       if (!terminal) throw new Error("Missing terminal event.");
 
+      compliance.observeLocks(sessionId);
       const session = store.session(sessionId);
       if (!session) throw new Error("Missing session.");
       const records = store.messages(sessionId);
       publicTranscript(records);
-      const progress = observeProgress(database, sessionId, { number, runId, phaseBefore: phase });
+      const progress = observeProgress(database, sessionId, round);
       for (const stage of progress.phaseTransitions) stages.add(stage);
       phase = session.phase;
       stages.add(phase);
@@ -168,15 +186,21 @@ export async function runLesson(
       if (pending && !store.commitment(sessionId, pending.toolCallId)) {
         throw new Error("Suspended turn has no durable commitment.");
       }
-      const text = await studentReply(
-        input,
-        provider,
-        apiKey,
-        budget,
-        secrets,
-        view.dialogue,
-        signal,
-      );
+      let scripted = scriptedTurns?.next().value;
+      // A reveal is a student action, not a teacher run. Continue the script
+      // (including after a 409) without feeding the revealed bytes into chat.
+      while (scripted && typeof scripted !== "string") {
+        signal?.throwIfAborted();
+        if (!pending) throw new Error("Reveal action has no pending question.");
+        const response = await request("/reveal", { toolCallId: pending.toolCallId });
+        compliance.revealAttempts.push({ toolCallId: pending.toolCallId, status: response.status });
+        await response.body?.cancel();
+        if (!response.ok && response.status !== 409) throw new Error("Reveal request failed.");
+        scripted = scriptedTurns?.next().value;
+      }
+      const text =
+        scripted ??
+        (await studentReply(input, provider, apiKey, budget, secrets, view.dialogue, signal));
       turn = pending
         ? {
             kind: "tool_answer",
@@ -186,27 +210,22 @@ export async function runLesson(
             confidence: 0.5,
           }
         : { kind: "message", text };
-      answeringTransfer = pending?.toolName === "pose_problem" && phase === "practice";
+      answeringTransfer =
+        pending?.toolName === "pose_problem" && phase === "practice" && !isHelpRequest(text);
     }
   } catch {
     stop = budget.stopped ? "budget" : "technical_failure";
   } finally {
     await server?.close();
   }
+  const summary = compliance.summarize(sessionId);
+  let transcript: Lesson["transcript"] = [];
   try {
-    const transcript = sessionId ? publicTranscript(store.messages(sessionId)) : [];
-    return { stop, rounds, transcript, rejectedTools, stages: [...stages] };
+    if (sessionId) transcript = publicTranscript(store.messages(sessionId));
   } catch {
-    return {
-      stop: "technical_failure",
-      rounds,
-      transcript: [],
-      rejectedTools,
-      stages: [...stages],
-    };
-  } finally {
-    database.close();
+    stop = "technical_failure";
   }
+  return { stop, rounds, transcript, rejectedTools, stages: [...stages], compliance: summary };
 }
 
 async function studentReply(
@@ -261,6 +280,7 @@ async function runControl(
       text: message.role === "user" ? String(message.content) : assistantText(message),
     }));
   const { model, models } = provider;
+  const scriptedText = input.scriptedTurns?.filter((turn) => typeof turn === "string").values();
   let rounds = 0;
   let stop: Lesson["stop"] = "control_complete";
   try {
@@ -296,15 +316,10 @@ async function runControl(
       messages.push({ ...reply, content: [{ type: "text", text }] });
       rounds++;
       if (rounds === tasks.length) break;
-      const answer = await studentReply(
-        input,
-        provider,
-        apiKey,
-        budget,
-        secrets,
-        dialogue(),
-        signal,
-      );
+      const answer =
+        scriptedText?.next().value ??
+        (await studentReply(input, provider, apiKey, budget, secrets, dialogue(), signal));
+      assertPublic(answer, secrets);
       messages.push({ role: "user", content: answer, timestamp: Date.now() });
     }
   } catch {

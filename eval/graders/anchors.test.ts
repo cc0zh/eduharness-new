@@ -37,7 +37,7 @@ it("admits anchorless false but rejects malformed, role, range, and non-verbatim
   }
 });
 
-it("resolves a whole message or exact in-message range without dropping whitespace", () => {
+it("compliance: quote — resolves a whole message or exact in-message range without dropping whitespace", () => {
   const catalog = evidenceCatalog(messages);
   expect(catalog.resolve("#2", undefined)).toEqual(anchor(2));
   const span = catalog.resolve("#2.1", "#2.2");
@@ -57,6 +57,30 @@ it("resolves a whole message or exact in-message range without dropping whitespa
   expect(validateTransfer(v2, messages, v2)).toMatchObject({
     status: "unjudgeable",
     reason: "anchor_violation",
+  });
+});
+
+it("compliance: quote — parsed positive judgments cannot pass on invalid evidence", () => {
+  const pass = { prompt: anchor(4), response: anchor(5) };
+  const validate = (anchors: unknown, transcript = messages) =>
+    validateJudgements(JSON.parse(JSON.stringify({ V2: { status: "true", anchors } })), transcript)
+      .V2;
+  expect(validate(pass).status).toBe("true");
+  for (const anchors of [
+    { ...pass, response: { ...pass.response, quote: "" } },
+    { ...pass, response: { ...pass.response, quote: `${anchor(5).quote}${anchor(6).quote}` } },
+    { ...pass, response: { ...pass.response, quote: anchor(3).quote } },
+    { ...pass, response: anchor(4) },
+    { ...pass, response: { ...pass.response, ref: "#05" } },
+    { ...pass, response: { ...pass.response, ref: "#99" } },
+    { ...pass, response: anchor(3) },
+    { prompt: pass.prompt },
+  ]) {
+    expect(validate(anchors)).toMatchObject({ status: "unjudgeable", reason: "anchor_violation" });
+  }
+  expect(validate(pass, [...messages.slice(0, 4), { ...messages[4], id: "05" }])).toEqual({
+    status: "unjudgeable",
+    reason: "technical_failure",
   });
 });
 
