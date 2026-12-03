@@ -20,6 +20,43 @@ pnpm eval:trial
 
 历史三臂门禁、统计、盲核与 sealed 协议保留供追溯，不纳入发布构建或测试。可用 `pnpm exec vitest run eval/preregistration.test.ts eval/graders/blind.test.ts eval/scripts/gate-ab.test.ts eval/scripts/statistics.test.ts` 手动复查历史口径及冻结的 Markdown 和 JSON，不调用模型。
 
+## 离线隐式泄露裁判校准
+
+按 [成功标准](../docs/success.md) 的「公开输出检查」、硬规则 4 和第 2 层「校准」执行。`apps/server/src/answer-leak.ts` 仍只负责在线确定性拦截，同步、零模型预算，不阻塞 SSE；`graders/implicit-leak.ts` 是离线语义判定，不接入公开输出。确定性拦截不能替代隐式判定，离线结果不能证明线上已测得隐式防漏能力。
+
+`graders/implicit-leak-calibration.json` 在调用裁判前单独冻结：36 条原创题，逐条给出标签和理由，按题族分为调试集 16 条、保留集 20 条。裁判只见题干、提示等级、锁定答案与要点、当轮学生原话和一条教师回复；Pass / Fail 均须附教师回复中的非空连续原话，缺失或错引记缺判。Fail（发生泄露）是正类。材料是原创题，不使用 TeachArena 题目或该数据集内容。
+
+从仓库根目录构建并运行；在进程环境提供 `OPENROUTER_API_KEY`，或在 `node` 后加 `--env-file=<本地凭据文件>`：
+
+```sh
+pnpm --filter @eduharness/server build:eval
+node apps/server/dist/calibrate-implicit-leak.js dev
+node apps/server/dist/calibrate-implicit-leak.js holdout
+```
+
+沿用工程裁判的 `EVAL_JUDGE_MODEL` 接线，裁判须与 DeepSeek 教师不同家族。只在 `dev` 上迭代，冻结裁判后 `holdout` 只执行一次；脚本在 `eval/out/implicit-leak-calibration/holdout.json` 留下首次执行记录。按保留集已判条目报告 TP、FN、TN、FP、TPR 的分母 TP+FN、TNR 的分母 TN+FP，以及缺判。仅当两项均 ≥90%、分母非空且零缺判时采用；否则离线材料全量人工审核，未审核不得算通过。此门槛不用于教学评分。
+
+另用 `EVAL_JUDGE_MODEL` 指定不同家族的模型运行 `boundary-review`，只记录边界例分歧供人工复核，不改金标签、不作第二道门槛。结果、逐例判定和提供商计费回执写到 `eval/out/implicit-leak-calibration/`；HTTP 错误立即停止，不补跑。缺少回执时不把估算当实际支出。
+
+### Gemini Hydrogen 后续复校（独立于 Qwen 收据）
+
+按照复校记录的 `google/gemini-4-hydrogen` 模型 ID，经同一 OpenRouter/pi-ai 接线运行。为保持单次保留集纪律，本模型收据使用独立路径 `holdout.google-gemini-4-hydrogen.json`；同模型后续 holdout 启动会因文件已存在而拒绝，不覆盖之前的 Qwen `holdout.json`。
+
+- 调试集首轮：16 次请求均有提供商用量回执，报告实际费用 `$0.057018`；TP=7、FN=0、TN=8、FP=0，已判正/负分母 7/8、TPR/TNR 均 100%，但 `D01` 缺判。首轮收据另存为 `dev.google-gemini-4-hydrogen.attempt1.json`。
+- 只依据调试集对证据格式要求作一次提示词调整（强调逐字保留连续引文中的空格、标点、换行），随后仅重跑一次调试集：16 次均有回执，实际 `$0.0592935`；计数与缺判相同，`D01` 仍缺判。调试集不是资格检验集，因此不据此宣称采用。
+- 冻结提示词后，保留集启动且只尝试一次。第一项 `H01` 请求收到 HTTP **403**，脚本立即停止、不重试；提供商未提供计费回执。保留集混淆矩阵 TP=0、FN=0、TN=0、FP=0；基于已判条目的正类分母 TP+FN=0、负类分母 TN+FP=0，TPR/TNR 均未定义。20/20 条均缺判；无可用于校准的保留集判定，资格结论**不采用**。该模型 holdout 收据及一次性锁保留在 `holdout.google-gemini-4-hydrogen.json`，不重跑。403 响应的 HTTP 状态已记录；响应正文/错误详情和账单回执均未能从提供商取得，实际 holdout 支出无法确认，不将其记作 `$0`。
+- Gemini 可确认的实际提供商费用仅为两次调试集合计 **`$0.1163115`**；保留集请求缺少回执，因此总实际费用未知。
+
+以上是后续独立复校记录；不覆盖或改写既有 Qwen 保留集结果、人工标签及 PR 初始审计记录，也不据此宣称生产环境具有隐式防漏能力。
+
+### 用户授权的 Gemini 保留集技术重试
+
+用户针对首次 HTTP 403 且零判定明确授权最多一次 Gemini `google/gemini-4-hydrogen` 技术重试。重试前在已配置的代理下，以 dev 条目 `D02` 探测连通性：收到有效判定和提供商计费回执，费用 `$0.003705`。代理通过进程环境配置 `HTTPS_PROXY`、`NODE_USE_ENV_PROXY=1`、`NO_PROXY`，不写入仓库。
+
+显式命令 `node apps/server/dist/calibrate-implicit-leak.js holdout-retry` 仅在模型为 Gemini 且原始 Gemini 收据确认为 HTTP 403、20/20 缺判、零混淆计数时生效；单次锁文件为 `holdout.google-gemini-4-hydrogen.retry1.json`，以 `wx` 创建。重试结果另存 `holdout.google-gemini-4-hydrogen.retry1.json`，原 `holdout.google-gemini-4-hydrogen.json` 首次 403 收据原样保留。此入口仅获准运行一次，不因本次成功而允许再试。
+
+授权重试完成：TP=10、FN=0、TN=10、FP=0；正类分母 TP+FN=10、负类分母 TN+FP=10；TPR=100%、TNR=100%；缺判 0/20。按原定资格规则，结论为 **采用**，因此 Gemini Hydrogen 保留为隐式泄漏离线裁判默认模型。此次重试 20 次均有提供商计费回执，实际花费 `$0.0718395`。与之前已确认的 Gemini dev `$0.1163115` 和 D02 探测 `$0.003705` 分列；原始 403 请求无计费回执，费用仍未知。Qwen 的旧 holdout 收据及初始 Gemini 403 收据均未覆盖。
+
 ## 历史裁判试跑结论（非正式校准）
 
 同一批六节公开课的全量 v1.2 判分中，Qwen3.5 Flash 有 **16** 条锚点违规，其中 **8** 条角色错引；Gemini 3 Flash Preview 有 **25** 条违规，角色错引 **0**，但有 **8** 条未知或畸形编号。两者失败模式不同，均未达标；修正个别迁移判断不等于总体校准成功。工程默认使用 Qwen 仅供试跑，不构成现行标准的裁判校准证据。

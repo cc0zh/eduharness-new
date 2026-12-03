@@ -139,11 +139,16 @@ export function prepareRubric(dimension: DimensionId, catalog: Catalog) {
 
 export type GradedLesson = { judgements: Judgements; transferV2: Judgement };
 
-export function createJudge(apiKey: string) {
+export function createJudgeClient(defaultModel = JUDGE_MODEL) {
   const models = createModels();
   models.setProvider(openrouterProvider());
-  const model = models.getModel("openrouter", process.env.EVAL_JUDGE_MODEL?.trim() || JUDGE_MODEL);
+  const model = models.getModel("openrouter", process.env.EVAL_JUDGE_MODEL?.trim() || defaultModel);
   if (!model) throw new Error("Configured judge is missing from the pi-ai registry.");
+  return { models, model };
+}
+
+export function createJudge(apiKey: string) {
+  const { models, model } = createJudgeClient();
   return {
     model,
     async grade(
