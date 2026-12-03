@@ -8,6 +8,7 @@ import {
   type LessonState,
   type NativeMessage,
   type PlanGraph,
+  ruleGateIssue,
   toLlmMessages,
   transitionPhase,
   validatePlan,
@@ -55,11 +56,15 @@ export function createRunAgent(
   let lesson = { ...initialLesson, turnsInPhase: (initialLesson.turnsInPhase ?? 0) + 1 };
   let pending: PendingQuestion | undefined;
   let injectedTail: UserMessage | undefined;
+  let askedRule = false;
   // An admitted learner message is already durable when Runs creates the agent.
   // Count only native user rows, never provider continuations or the request-only tail.
-  const studentTurn = teacher.suspensionEnabled
-    ? 0
-    : history.filter((message) => message.role === "user").length;
+  const studentTurn = history.filter((message) => message.role === "user").length;
+
+  function rejectRuleGate(message: string): never {
+    lesson = { ...lesson, ruleGateDenials: (lesson.ruleGateDenials ?? 0) + 1 };
+    throw new Error(message);
+  }
 
   function suspend(name: PendingQuestion["toolName"], id: string, args: unknown) {
     if (alreadyCommitted?.(id)) throw new Error("Question toolCallId was already committed.");
@@ -100,7 +105,11 @@ export function createRunAgent(
       return result(JSON.stringify(verifyCalculation(expression, expected)));
     },
     transition_phase: (_id, args) => {
-      const { phase, checkPassed } = args as { phase: LessonPhase; checkPassed?: boolean };
+      const { phase, checkPassed, ruleExpressed } = args as {
+        phase: LessonPhase;
+        checkPassed?: boolean;
+        ruleExpressed?: boolean;
+      };
       let proposed: LessonState = lesson;
       if (
         checkPassed !== undefined &&
@@ -108,6 +117,18 @@ export function createRunAgent(
         lesson.suspended.answer !== undefined
       ) {
         proposed = applyCheckTransition(lesson, { type: "judge", correct: checkPassed });
+      }
+      if (ruleExpressed !== undefined) {
+        const attempts = lesson.ruleAttempts ?? [];
+        const candidate = attempts.at(-1);
+        if (candidate?.status !== "candidate") throw new Error("No rule candidate.");
+        proposed = {
+          ...proposed,
+          ruleAttempts: [
+            ...attempts.slice(0, -1),
+            { ...candidate, status: ruleExpressed ? "accepted" : "not_a_rule" },
+          ],
+        };
       }
       if (!teacher.suspensionEnabled && lesson.phase === "teach" && phase === "practice") {
         proposed = {
@@ -142,6 +163,11 @@ export function createRunAgent(
         lesson = { ...lesson, postedTeachChecks: [...posted, { nodeId, studentTurn }] };
       return result("Question posted.");
     },
+    ask_rule: (_id, args) => {
+      lesson = { ...lesson, ruleRequest: { nodeId: (args as { nodeId: string }).nodeId } };
+      askedRule = true;
+      return { ...result("Rule question posted; wait for the learner."), terminate: true };
+    },
     pose_problem: (id, args) =>
       teacher.suspensionEnabled ? suspend("pose_problem", id, args) : result("Question posted."),
   };
@@ -154,6 +180,8 @@ export function createRunAgent(
       if (!handler) throw new Error(`Teacher tool '${tool.name}' has no bound runtime handler.`);
       await onToolExecuting?.(id, tool.name);
       signal?.throwIfAborted();
+      const issue = ruleGateIssue(lesson, tool.name, args as Record<string, unknown>, studentTurn);
+      if (issue) rejectRuleGate(issue);
       return handler(id, args);
     },
   }));
@@ -185,6 +213,14 @@ export function createRunAgent(
       const calls = assistantMessage.content.flatMap((block) =>
         block.type === "toolCall" ? [{ toolCallId: block.id, name: block.name }] : [],
       );
+      if (
+        toolCall.name === "ask_rule" &&
+        (calls.length !== 1 ||
+          assistantMessage.content.some((block) => block.type === "text" && block.text.trim()))
+      ) {
+        lesson = { ...lesson, ruleGateDenials: (lesson.ruleGateDenials ?? 0) + 1 };
+        return { block: true, reason: "Call ask_rule alone with no accompanying prose." };
+      }
       if (pending && !teacher.maskEnabled) {
         return { block: true, reason: "Wait for the learner's answer.", terminate: true };
       }
@@ -197,7 +233,8 @@ export function createRunAgent(
       );
       if (!decision.allowed) return { block: true, reason: decision.message, terminate: !!pending };
     },
-    finishTurn: (_turn, signal) => (pending || signal?.aborted ? { action: "end" } : undefined),
+    finishTurn: (_turn, signal) =>
+      pending || askedRule || signal?.aborted ? { action: "end" } : undefined,
   });
 
   return { agent, lesson: () => lesson, pending: () => pending };

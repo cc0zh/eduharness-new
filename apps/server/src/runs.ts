@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { Agent, AgentEvent } from "@earendil-works/pi-agent-core";
 import {
   applyCheckTransition,
+  assessRuleAnswer,
   type NativeMessage,
   type PersistedMessage,
+  projectEvalTranscript,
 } from "../../../packages/core/src/index.js";
 import { createRunAgent, type ServerRuntime } from "./agent-runtime.js";
 import { observeRequests } from "./request-ledger.js";
@@ -90,6 +92,22 @@ export class Runs {
       const now = Date.now();
       session.status = "active";
       session.round += 1;
+      if (turn.kind === "message" && session.lesson.ruleRequest) {
+        const transcript = projectEvalTranscript(this.store.messages(sessionId));
+        const last = transcript.at(-1);
+        const attempt = assessRuleAnswer(
+          session.lesson.ruleRequest.nodeId,
+          session.round,
+          last?.role === "teacher" ? String(Number(last.id) + 1) : null,
+          turn.text,
+          transcript.filter(({ role }) => role === "teacher"),
+        );
+        session.lesson = {
+          ...session.lesson,
+          ruleRequest: undefined,
+          ruleAttempts: [...(session.lesson.ruleAttempts ?? []), attempt],
+        };
+      }
       if (turn.kind === "tool_answer" && session.lesson.suspended) {
         this.store.insertMessage(
           this.record(run, {

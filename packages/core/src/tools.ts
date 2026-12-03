@@ -45,6 +45,19 @@ const toolDefinitions = [
     },
   },
   {
+    name: "ask_rule",
+    label: "Invite the learner to state the rule",
+    description:
+      "In teach, ask for the learner's own rule about the core node you have just worked on. Call on its own, with no public prose in that message. Runtime supplies the question and waits for the next learner turn.",
+    executionMode: "sequential",
+    parameters: {
+      type: "object",
+      properties: { nodeId: { type: "string" } },
+      required: ["nodeId"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "calc_verify",
     label: "Verify a calculation",
     description: "Check a numeric arithmetic expression against a numeric result (without units).",
@@ -110,12 +123,13 @@ const toolDefinitions = [
     name: "transition_phase",
     label: "Transition lesson phase",
     description:
-      "Move to the next lesson phase. After an ask_check answer, compare it to the original question and key, then submit checkPassed. Use the current phase to record the decision without advancing.",
+      "Move to the next lesson phase. After an ask_check answer, compare it to the original question and key, then submit checkPassed. After ask_rule, submit ruleExpressed on phase teach: true only if the latest learner response actually states a reusable, sound rule for that node; false if missing, mistaken or off-topic. Use the current phase to record a decision without advancing.",
     parameters: {
       type: "object",
       properties: {
         phase: StringEnum(["probe", "plan", "teach", "practice"] as const),
         checkPassed: { type: "boolean" },
+        ruleExpressed: { type: "boolean" },
       },
       required: ["phase"],
       additionalProperties: false,
@@ -124,7 +138,8 @@ const toolDefinitions = [
   {
     name: "update_board",
     label: "Update lesson board",
-    description: "Record learner-facing progress.",
+    description:
+      "Publish the learner-facing rule, summary or board after a rule answer is accepted.",
     parameters: {
       type: "object",
       properties: { text: { type: "string" } },
@@ -147,6 +162,8 @@ const toolVisibility: Readonly<Record<string, ToolVisibility | undefined>> = dee
   update_board: { textField: "text", showResult: true },
 });
 
+export const RULE_QUESTION = "用你自己的话说说：下次遇到刚才那类情况，你会依据什么来判断？";
+
 export function getToolVisibility(name: string): ToolVisibility | undefined {
   return Object.hasOwn(toolVisibility, name) ? toolVisibility[name] : undefined;
 }
@@ -164,6 +181,7 @@ export function visibleToolText(
   failed?: ReadonlySet<string>,
 ): string | undefined {
   if (block.type !== "toolCall" || block.argumentsError || failed?.has(block.id)) return undefined;
+  if (block.name === "ask_rule") return RULE_QUESTION;
   const field = getToolVisibility(block.name)?.textField;
   const value = field === undefined ? undefined : block.arguments[field];
   return typeof value === "string" ? value : undefined;

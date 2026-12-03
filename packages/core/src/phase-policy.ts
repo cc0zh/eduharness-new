@@ -66,7 +66,7 @@ export function validatePlan(plan: PlanGraph): string[] {
 const phaseAllow: Record<LessonPhase, readonly string[]> = {
   probe: ["plan_init", "calc_verify", "update_board", "transition_phase"],
   plan: ["plan_init", "calc_verify", "update_board", "transition_phase"],
-  teach: ["ask_check", "calc_verify", "update_board", "transition_phase"],
+  teach: ["ask_check", "ask_rule", "calc_verify", "update_board", "transition_phase"],
   practice: ["pose_problem", "calc_verify", "update_board", "transition_phase"],
 };
 
@@ -145,6 +145,48 @@ const nextPhases: Record<LessonPhase, readonly LessonPhase[]> = {
   practice: [],
 };
 
+export function acceptedRuleNode(state: LessonState): string | undefined {
+  const latest = state.ruleAttempts?.at(-1);
+  return latest?.status === "accepted" ? latest.nodeId : undefined;
+}
+
+/** Shared independently of the S-only masking, suspension and key policy. */
+export function ruleGateIssue(
+  state: LessonState,
+  toolName: string,
+  args: Readonly<Record<string, unknown>>,
+  round: number,
+): string | undefined {
+  const accepted = acceptedRuleNode(state);
+  if (toolName === "ask_rule") {
+    if (state.phase !== "teach" || state.suspended || state.ruleRequest || accepted)
+      return "ask_rule needs teach, no open question or check, and no accepted rule yet.";
+    if (!state.plan?.nodes.some((node) => node.core && node.nodeId === args.nodeId))
+      return "ask_rule requires a core nodeId from the plan.";
+  }
+  if (toolName === "update_board" && !accepted)
+    return "The public board is locked until the learner has stated an accepted rule.";
+  if (
+    toolName === "pose_problem" &&
+    (state.phase !== "practice" || accepted !== args.nodeId || !accepted)
+  )
+    return "Transfer requires practice and the core node with an accepted ask_rule answer.";
+  if (toolName === "transition_phase") {
+    if (args.ruleExpressed !== undefined) {
+      const attempt = state.ruleAttempts?.at(-1);
+      if (
+        state.phase !== "teach" ||
+        args.phase !== "teach" ||
+        attempt?.answerRound !== round ||
+        attempt.status !== "candidate"
+      )
+        return "ruleExpressed can only judge a fresh, non-parrot ask_rule candidate in teach.";
+    }
+    if (args.phase === "practice" && !accepted)
+      return "Before practice, receive and accept the learner's own rule with ask_rule.";
+  }
+}
+
 export function transitionPhase(
   state: LessonState,
   phase: LessonPhase,
@@ -163,15 +205,18 @@ export function transitionPhase(
   if (phase === "practice") {
     const passed = practiceEvidence === "passed-check";
     const evidence = passed ? state.completedChecks : (state.taughtNodes ?? []);
+    const ruleNode = acceptedRuleNode(state);
     if (
       state.phase !== "teach" ||
       state.suspended !== undefined ||
-      !state.plan?.nodes.some((node) => node.core && evidence.includes(node.nodeId))
+      !state.plan?.nodes.some(
+        (node) => node.core && node.nodeId === ruleNode && evidence.includes(node.nodeId),
+      )
     )
       issues.push(
         passed
-          ? "Before practice, finish any suspended task and complete an ask_check answer-and-judge loop for at least one core nodeId in teach."
-          : "Before practice, post an ask_check for a core nodeId in teach and wait for the learner's next message.",
+          ? "Before practice, finish any suspended task and pass ask_check for the accepted rule's core nodeId."
+          : "Before practice, post ask_check for the accepted rule's core nodeId in teach and wait for a learner reply.",
       );
   }
   return { state: issues.length > 0 ? state : { ...state, phase }, issues };

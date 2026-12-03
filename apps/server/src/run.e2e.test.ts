@@ -559,17 +559,20 @@ it.each(["B", "C"] as const)(
               transfer("too-early"),
             ],
           }),
-        (reply) => {
-          reply.text("Your turn.");
-          reply.finish();
-        },
-        (reply) => reply.finish({ calls: [transfer("at-handoff")] }),
+        (reply) => reply.finish({ calls: [call("ask_rule", "rule", { nodeId: "core" })] }),
+        (reply) =>
+          reply.finish({
+            calls: [
+              call("transition_phase", "accepted-rule", { phase: "teach", ruleExpressed: true }),
+            ],
+          }),
         (reply) =>
           reply.finish({
             calls: [
               call("transition_phase", "after-turn", { phase: "practice", checkPassed: false }),
             ],
           }),
+        (reply) => reply.finish({ calls: [transfer("at-handoff")] }),
         (reply) => reply.finish(),
       ],
       { arm },
@@ -598,11 +601,16 @@ it.each(["B", "C"] as const)(
       }).transferPosted,
     ).toBe(false);
 
-    expect((await f.post("/turns", { text: "I don't know yet." })).status).toBe(202);
+    expect(
+      (await f.post("/turns", { text: "I compare by making the denominators equal." })).status,
+    ).toBe(202);
     const after = await (
       await readStream(await f.get(`/stream?afterSeq=${before.at(-1)?.seq}`))
     ).all();
-    expect(errors(after)).toEqual([["after-turn", false]]);
+    expect(errors(after)).toEqual([
+      ["accepted-rule", false],
+      ["after-turn", false],
+    ]);
     expect(after.at(-1)?.event).toBe("run_end");
     expect(await (await f.get("/view")).json()).toMatchObject({ phase: "practice" });
     expect(

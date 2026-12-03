@@ -30,6 +30,7 @@ test("each arm keeps sorted, frozen tools and a stable static cache prefix acros
     const initialHash = hashConfig(config);
     expect(tools.map(({ name }) => name)).toEqual([
       "ask_check",
+      "ask_rule",
       "calc_verify",
       "plan_init",
       "pose_problem",
@@ -46,7 +47,7 @@ test("each arm keeps sorted, frozen tools and a stable static cache prefix acros
         .map(({ name }) => name),
     ).toEqual(arm === "S" ? ["ask_check", "pose_problem"] : []);
     expect(tools.filter((tool) => tool.executionMode).map(({ name }) => name)).toEqual(
-      arm === "S" ? ["ask_check", "pose_problem"] : [],
+      arm === "S" ? ["ask_check", "ask_rule", "pose_problem"] : ["ask_rule"],
     );
 
     const tail = dynamicTail({ phase: "probe", turnsInPhase: 3, completedChecks: [] });

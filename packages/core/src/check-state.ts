@@ -1,3 +1,4 @@
+import type { RuleAttempt } from "./rule-evidence.js";
 import type { LessonPhase } from "./types.js";
 
 export interface PlanNode {
@@ -20,6 +21,10 @@ export interface LessonState {
   readonly postedTeachChecks?: readonly { readonly nodeId: string; readonly studentTurn: number }[];
   /** Coverage confirmed on entry to practice, not mastery. */
   readonly taughtNodes?: readonly string[];
+  /** A separately budgeted learner turn, shared across arms; no answer key or S-only suspension. */
+  readonly ruleRequest?: { readonly nodeId: string };
+  readonly ruleAttempts?: readonly RuleAttempt[];
+  readonly ruleGateDenials?: number;
   readonly suspended?: {
     readonly kind: "ask_check" | "pose_problem";
     readonly nodeId?: string;

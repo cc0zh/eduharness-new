@@ -10,20 +10,22 @@ type Attempt = {
 /** Reserve at dispatch, not after the usage chunk: aborts and retries may have no usage. */
 export class LiveBudget {
   private readonly attempts: Attempt[] = [];
-  readonly limitUsd = 3;
   stopped = false;
 
   constructor(
     private readonly model: Model<Api>,
     private readonly priorAccountedUsd = 0,
     private readonly onAccounted?: (accountedUsd: number) => void,
+    readonly limitUsd = 3,
+    private readonly onHttpError?: (status: number) => void,
   ) {
     if (
+      !(limitUsd > 0) ||
       !Number.isFinite(priorAccountedUsd) ||
       priorAccountedUsd < 0 ||
       priorAccountedUsd > this.limitUsd
     ) {
-      throw new Error("Prior budget accounting must be between $0 and $3.");
+      throw new Error(`Prior budget accounting must be between $0 and $${limitUsd}.`);
     }
   }
 
@@ -45,7 +47,7 @@ export class LiveBudget {
       init?.signal?.throwIfAborted();
       if (this.stopped || this.accountedUsd() + upperUsd > this.limitUsd) {
         this.stopped = true;
-        throw new Error("Live budget: next provider attempt could exceed $3.");
+        throw new Error(`Live budget: next provider attempt could exceed $${this.limitUsd}.`);
       }
       const attempt = { role, upperUsd } as Attempt;
       this.attempts.push(attempt);
@@ -53,6 +55,7 @@ export class LiveBudget {
       this.onAccounted?.(this.accountedUsd());
       const response = await dispatch(input, init);
       attempt.httpStatus = response.status;
+      if (!response.ok) this.onHttpError?.(response.status);
       return response;
     };
     return {

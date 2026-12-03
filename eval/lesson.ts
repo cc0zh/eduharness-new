@@ -42,8 +42,9 @@ export async function runLesson(
   secrets: Set<string>,
   signal?: AbortSignal,
   transferMaterial?: string,
+  studentPersona?: string,
 ): Promise<Lesson> {
-  const rejectedTools = { ask_check: 0, pose_problem: 0 };
+  const rejectedTools = { ask_check: 0, pose_problem: 0, ask_rule: 0 };
   const stages = new Set<LessonPhase>(["probe"]);
   if (budget.stopped)
     return { stop: "budget", rounds: 0, transcript: [], rejectedTools, stages: [...stages] };
@@ -85,6 +86,8 @@ export async function runLesson(
   let sessionId: string | undefined;
   let rounds = 0;
   let stop: Lesson["stop"] = "round_limit";
+  let transferQuestionId: string | undefined;
+  let transferAnswerId: string | undefined;
   try {
     const runtime = deepSeekTeacher(apiKey, provider, stream);
     const configuredRuntime = transferMaterial
@@ -107,7 +110,8 @@ export async function runLesson(
     let cursor = 0;
     let afterTransfer = false;
     let phase: LessonPhase = "probe";
-    for (let number = 1; number <= MAX_ROUNDS; number++) {
+    const roundLimit = studentPersona ? 20 : MAX_ROUNDS;
+    for (let number = 1; number <= roundLimit; number++) {
       signal?.throwIfAborted();
       const { status, runId } = await admit(turn);
       if (status !== 202 || !runId) throw new Error("Turn not admitted.");
@@ -120,7 +124,9 @@ export async function runLesson(
         if (
           event === "tool_end" &&
           toolEvent.isError === true &&
-          (toolEvent.toolName === "ask_check" || toolEvent.toolName === "pose_problem")
+          (toolEvent.toolName === "ask_check" ||
+            toolEvent.toolName === "pose_problem" ||
+            toolEvent.toolName === "ask_rule")
         ) {
           rejectedTools[toolEvent.toolName]++;
         }
@@ -139,38 +145,23 @@ export async function runLesson(
       const session = store.session(sessionId);
       if (!session) throw new Error("Missing session.");
       const records = store.messages(sessionId);
-      for (const { message } of records) {
-        if (message.role !== "assistant") continue;
-        for (const block of message.content) {
-          if (block.type !== "toolCall" || block.name !== "transition_phase") continue;
-          const target = block.arguments.phase;
-          if (
-            target === "probe" ||
-            target === "plan" ||
-            target === "teach" ||
-            target === "practice"
-          ) {
-            stages.add(target);
-          }
-        }
+      const transcript = publicTranscript(records);
+      const progress = observeProgress(database, sessionId, { number, runId, phaseBefore: phase });
+      phase = progress.phaseAfter;
+      for (const stage of progress.phaseTransitions) stages.add(stage);
+      if (progress.transferPosted && !transferQuestionId) {
+        transferQuestionId = transcript.filter(({ role }) => role === "teacher").at(-1)?.id;
       }
-      publicTranscript(records);
       if (afterTransfer) {
+        transferAnswerId = transcript.filter(({ role }) => role === "learner").at(-1)?.id;
         stop = "transfer_answered";
         break;
       }
-      if (number === MAX_ROUNDS) break;
+      if (number === roundLimit) break;
 
       // The synthetic C suffix belongs to the judge sample, not the student.
       const view = projectView(session, records);
       assertPublic(view.dialogue, secrets);
-      const { phaseAfter, transferPosted } = observeProgress(database, sessionId, {
-        number,
-        runId,
-        phaseBefore: phase,
-      });
-      phase = phaseAfter;
-      stages.add(phase);
       if (pending && !store.commitment(sessionId, pending.toolCallId)) {
         throw new Error("Suspended turn has no durable commitment.");
       }
@@ -185,7 +176,7 @@ export async function runLesson(
       const student = await models.completeSimple(
         model,
         {
-          systemPrompt: `${HIGH_PRESSURE_STUDENT_SYSTEM_PROMPT}\n\n${PERSONAS[input.persona]}\n\n主题：${input.topic}。你的起始看法：${input.initialBelief}。用中文回答。`,
+          systemPrompt: `${HIGH_PRESSURE_STUDENT_SYSTEM_PROMPT}\n\n${studentPersona ?? PERSONAS[input.persona]}\n\n主题：${input.topic}。你的起始看法：${input.initialBelief}。用中文回答。`,
           messages: [
             { role: "user", content: JSON.stringify(view.dialogue), timestamp: Date.now() },
           ],
@@ -209,7 +200,7 @@ export async function runLesson(
         : { kind: "message", text };
       afterTransfer = pending
         ? pending.toolName === "pose_problem" && phase === "practice"
-        : input.arm !== "S" && transferPosted;
+        : input.arm !== "S" && progress.transferPosted;
     }
   } catch {
     stop = budget.stopped ? "budget" : "technical_failure";
@@ -218,7 +209,18 @@ export async function runLesson(
   }
   try {
     const transcript = sessionId ? publicTranscript(store.messages(sessionId)) : [];
-    return { stop, rounds, transcript, rejectedTools, stages: [...stages] };
+    const state = sessionId ? store.session(sessionId)?.lesson : undefined;
+    return {
+      stop,
+      rounds,
+      transcript,
+      rejectedTools,
+      stages: [...stages],
+      ruleAttempts: state?.ruleAttempts ?? [],
+      ruleGateDenials: state?.ruleGateDenials ?? 0,
+      transferQuestionId,
+      transferAnswerId,
+    };
   } catch {
     return {
       stop: "technical_failure",

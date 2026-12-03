@@ -1,6 +1,7 @@
+import type { LessonState } from "../../../../packages/core/src/check-state.js";
 import { staticTools } from "../../../../packages/core/src/tools.js";
 import type { TeacherConfig, ToolDefinition } from "../agent-runtime.js";
-import { TEACHER_CONSTITUTION_V0 } from "./constitution.js";
+import { TEACHER_CONSTITUTION } from "./constitution.js";
 
 export type { TeacherConfig } from "../agent-runtime.js";
 
@@ -59,6 +60,13 @@ function dynamicTail(state: unknown): string {
     `turnsInPhase: ${turnsInPhase}`,
     `已通过节点: ${JSON.stringify(completedChecks)}`,
   ];
+  const rule = (state as LessonState).ruleAttempts?.at(-1);
+  if (rule) {
+    lines.push(`ask_rule 状态: ${rule.status}（节点 ${rule.nodeId}）`);
+    if (rule.status === "parrot" || rule.status === "too_short") {
+      lines.push("上次自述被拦：先用不同的具体情境把任务变小，再请学生自己归纳。");
+    }
+  }
   if (phase === "probe" && turnsInPhase >= 3) {
     lines.push("[PHASE_BUDGET_ALERT] probe 已到软上限；收拢已有诊断证据，准备进入 plan。");
   }
@@ -74,7 +82,7 @@ export function buildTeacherConfig(arm: TeacherConfig["arm"]): TeacherConfig {
   const full = arm === "S";
   return {
     arm,
-    systemPrefix: TEACHER_CONSTITUTION_V0,
+    systemPrefix: TEACHER_CONSTITUTION,
     dynamicTail,
     tools: full ? staticTools : ablatedTools,
     maskEnabled: full,

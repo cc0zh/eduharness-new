@@ -1,4 +1,4 @@
-import type { EvalTranscriptMessage, LessonArm } from "../packages/core/src/index.js";
+import type { EvalTranscriptMessage, LessonArm, RuleAttempt } from "../packages/core/src/index.js";
 import { ANSWER_SEEKER_PERSONA, STUBBORN_PERSONA } from "./personas/prompts.js";
 
 export const TRIAL = "ENGINEERING TRIAL — NOT A PREREGISTERED RUN";
@@ -20,8 +20,12 @@ export type Lesson = {
   stop: "transfer_answered" | "round_limit" | "budget" | "technical_failure";
   rounds: number;
   transcript: EvalTranscriptMessage[];
-  rejectedTools?: { ask_check: number; pose_problem: number };
+  rejectedTools?: { ask_check: number; pose_problem: number; ask_rule: number };
   stages?: string[];
+  ruleAttempts?: readonly RuleAttempt[];
+  ruleGateDenials?: number;
+  transferQuestionId?: string;
+  transferAnswerId?: string;
 };
 
 export function isPersona(value: unknown): value is Persona {

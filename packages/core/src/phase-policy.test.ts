@@ -7,6 +7,17 @@ const graph: PlanGraph = {
   edges: [],
 };
 const state: LessonState = { phase: "probe", plan: graph, completedChecks: [], committedKey: null };
+const ruleAttempts = [
+  {
+    nodeId: "coreA",
+    answerRound: 2,
+    answerId: "3",
+    teacherId: "2",
+    previousOverlap: 0,
+    maxPriorOverlap: 0,
+    status: "accepted",
+  },
+] as const;
 
 describe("phase policy", () => {
   it("validates ids, edges and empty plans, and detects deep cycles without recursion limits", () => {
@@ -63,13 +74,16 @@ describe("phase policy", () => {
       transitionPhase({ ...state, phase: "teach", completedChecks: [] }, "practice").issues,
     ).not.toEqual([]);
     expect(
-      transitionPhase({ ...state, phase: "teach", completedChecks: ["coreA"] }, "practice").issues,
+      transitionPhase(
+        { ...state, phase: "teach", completedChecks: ["coreA"], ruleAttempts },
+        "practice",
+      ).issues,
     ).toEqual([]);
     expect(transitionPhase({ ...state, phase: "teach" }, "plan").issues).not.toEqual([]);
   });
 
   it("uses taught core nodes only in the non-suspending arms", () => {
-    const teach = { ...state, phase: "teach" as const, taughtNodes: ["coreA"] };
+    const teach = { ...state, phase: "teach" as const, taughtNodes: ["coreA"], ruleAttempts };
     expect(transitionPhase(teach, "practice", "taught-node").issues).toEqual([]);
     expect(transitionPhase(teach, "practice").issues).not.toEqual([]);
     expect(

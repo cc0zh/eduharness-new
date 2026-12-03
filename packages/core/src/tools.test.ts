@@ -5,6 +5,7 @@ describe("static tool contracts", () => {
   it("freezes sorted schemas and declares pi-ai string enums and required suspension fields", () => {
     expect(staticTools.map(({ name }) => name)).toEqual([
       "ask_check",
+      "ask_rule",
       "calc_verify",
       "plan_init",
       "pose_problem",
@@ -14,7 +15,7 @@ describe("static tool contracts", () => {
     expect(Object.isFrozen(staticTools)).toBe(true);
     expect(
       staticTools.filter((tool) => tool.executionMode === "sequential").map((tool) => tool.name),
-    ).toEqual(["ask_check", "pose_problem"]);
+    ).toEqual(["ask_check", "ask_rule", "pose_problem"]);
     for (const tool of staticTools) {
       expect(Object.isFrozen(tool)).toBe(true);
       expect(Object.isFrozen(tool.parameters)).toBe(true);
