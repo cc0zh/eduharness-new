@@ -47,11 +47,18 @@ export function applyFrame(previous: Timeline, frame: DurableFrame): Timeline {
   switch (frame.type) {
     case "message": {
       if (frame.role !== "user" && frame.role !== "assistant") return next;
-      const text = [frame.text, ...(frame.toolPrompts ?? [])].filter(Boolean).join("\n\n");
-      if (text)
+      // SSE toolPrompts is untyped (questions and board notes alike). Keep
+      // the message position but use only typed public question calls for dialogue.
+      if (frame.text || frame.toolPrompts?.length)
         next.entries = [
           ...previous.entries,
-          { kind: "message", id: frame.messageId, seq: frame.seq, role: frame.role, text },
+          {
+            kind: "message",
+            id: frame.messageId,
+            seq: frame.seq,
+            role: frame.role,
+            text: frame.text ?? "",
+          },
         ];
       break;
     }
@@ -102,20 +109,29 @@ export function applyFrame(previous: Timeline, frame: DurableFrame): Timeline {
 export function publicDesk(view: ViewProjection | undefined) {
   const board: { id: string; text: string }[] = [];
   const prompts = new Map<string, string>();
-  for (const { message } of view?.xray ?? []) {
+  const questionsByMessage = new Map<string, string[]>();
+  for (const { message, messageId } of view?.xray ?? []) {
     if (message.role !== "assistant") continue;
+    const questions: string[] = [];
     for (const block of message.content) {
       if (block.type !== "toolCall") continue;
       if (block.name === "update_board" && typeof block.arguments.text === "string") {
         board.push({ id: block.id, text: block.arguments.text });
       }
-      if (block.name === "ask_check" && typeof block.arguments.stem === "string")
-        prompts.set(block.id, block.arguments.stem);
-      if (block.name === "pose_problem" && typeof block.arguments.transferContext === "string")
-        prompts.set(block.id, block.arguments.transferContext);
+      const prompt =
+        block.name === "ask_check"
+          ? block.arguments.stem
+          : block.name === "pose_problem"
+            ? block.arguments.transferContext
+            : undefined;
+      if (typeof prompt === "string") {
+        prompts.set(block.id, prompt);
+        questions.push(prompt);
+      }
     }
+    if (questions.length) questionsByMessage.set(messageId, questions);
   }
   if (view?.pendingQuestion)
     prompts.set(view.pendingQuestion.toolCallId, view.pendingQuestion.prompt);
-  return { board, prompts };
+  return { board, prompts, questionsByMessage };
 }

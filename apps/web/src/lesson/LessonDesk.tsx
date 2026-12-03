@@ -7,6 +7,7 @@ import {
   Lightbulb,
   MessageCircle,
   RotateCw,
+  ScanLine,
   ShieldCheck,
   Square,
 } from "lucide-react";
@@ -22,7 +23,7 @@ import {
   primary,
   Review,
   Whiteboard,
-  XRay,
+  XRayDrawer,
 } from "./DeskPanels";
 import { type Action, publicDesk } from "./timeline";
 import { useLesson } from "./useLesson";
@@ -34,15 +35,26 @@ const labels: Record<Action, string> = {
   continue: "继续对话",
 };
 const steps = ["独立思考", "方向提示", "半步提示", "可看解析"] as const;
+const auditPreference = "eduharness:audit-open";
+
+function initialAuditOpen() {
+  if (new URLSearchParams(window.location.search).get("xray") === "1") return true;
+  try {
+    return localStorage.getItem(auditPreference) === "1";
+  } catch {
+    return false;
+  }
+}
 
 export function LessonDesk() {
   const lesson = useLesson();
   const { view, timeline, connection } = lesson;
-  const { board, prompts } = publicDesk(view);
+  const { board, prompts, questionsByMessage } = publicDesk(view);
   const questionId = view?.pendingQuestion?.toolCallId;
   const level = view?.hintLevel ?? 0;
   const ready = connection === "ready" && !lesson.sending;
   const [draft, setDraft] = useState("");
+  const [auditOpen, setAuditOpen] = useState(initialAuditOpen);
   const [askedForHelp, setAskedForHelp] = useState<string>();
   const [dialog, setDialog] = useState<"review" | "confirm" | "solution">();
   const [revealId, setRevealId] = useState<string>();
@@ -126,6 +138,15 @@ export function LessonDesk() {
     else composer.current?.focus();
   }
 
+  function toggleAudit(open: boolean) {
+    setAuditOpen(open);
+    try {
+      localStorage.setItem(auditPreference, open ? "1" : "0");
+    } catch {
+      // The drawer still works if the browser disables storage.
+    }
+  }
+
   return (
     <div className="mx-auto flex min-h-dvh max-w-[110rem] flex-col gap-3 px-3 pb-3 sm:px-5 sm:pb-5 lg:h-dvh lg:overflow-hidden lg:px-6">
       <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-b border-line py-3.5 sm:py-4">
@@ -146,9 +167,21 @@ export function LessonDesk() {
         <nav aria-label="课堂进度" className="order-last w-full sm:order-none sm:w-auto">
           <PhaseRail phase={view?.phase ?? "probe"} />
         </nav>
-        <button type="button" className={outline} onClick={() => setDialog("review")}>
-          <ClipboardList size={16} aria-hidden="true" /> 本课复盘
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className={outline} onClick={() => setDialog("review")}>
+            <ClipboardList size={16} aria-hidden="true" /> 本课复盘
+          </button>
+          <button
+            type="button"
+            aria-expanded={auditOpen}
+            aria-haspopup="dialog"
+            aria-controls={auditOpen ? "x-ray" : undefined}
+            className={outline}
+            onClick={() => toggleAudit(!auditOpen)}
+          >
+            <ScanLine size={16} aria-hidden="true" /> 审计视图
+          </button>
+        </div>
       </header>
 
       <nav
@@ -161,12 +194,9 @@ export function LessonDesk() {
         <a href="#whiteboard" className="underline decoration-line underline-offset-4">
           白板
         </a>
-        <a href="#x-ray" className="underline decoration-line underline-offset-4">
-          X-Ray
-        </a>
       </nav>
 
-      <main className="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(0,1.08fr)_minmax(0,1.12fr)_minmax(16rem,0.74fr)] xl:gap-4">
+      <main className="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.14fr)] xl:gap-4">
         <section
           id="dialogue"
           aria-labelledby="dialogue-title"
@@ -211,10 +241,14 @@ export function LessonDesk() {
                 </p>
               </div>
             )}
-            {timeline.entries.map((entry) =>
-              entry.kind === "message" ? (
-                <Message key={entry.seq} speaker={entry.role} text={entry.text} />
-              ) : (
+            {timeline.entries.map((entry) => {
+              if (entry.kind === "message") {
+                const text = [entry.text, ...(questionsByMessage.get(entry.id) ?? [])]
+                  .filter(Boolean)
+                  .join("\n\n");
+                return text ? <Message key={entry.seq} speaker={entry.role} text={text} /> : null;
+              }
+              return (
                 <div
                   key={entry.seq}
                   className="space-y-2 rounded-lg border border-accent/25 bg-accent-soft px-3 py-3 text-[13px] text-accent"
@@ -244,8 +278,8 @@ export function LessonDesk() {
                     ))}
                   </div>
                 </div>
-              ),
-            )}
+              );
+            })}
             {lesson.snapshot?.text && <Message speaker="assistant" text={lesson.snapshot.text} />}
           </div>
 
@@ -343,9 +377,9 @@ export function LessonDesk() {
         </section>
 
         <Whiteboard board={board} />
-        <XRay view={view} timeline={timeline} />
       </main>
 
+      {auditOpen && <XRayDrawer view={view} timeline={timeline} close={() => toggleAudit(false)} />}
       {dialog === "review" && (
         <Modal title="本课复盘" close={() => setDialog(undefined)}>
           <Review

@@ -16,13 +16,18 @@ import { applyFrame, emptyTimeline, type Timeline } from "./timeline";
 
 const storageKey = "eduharness:desk:v1";
 type Resume = { sessionId: string; timeline: Timeline };
+const projectionVersion = 2;
 type Connection = "syncing" | "running" | "ready" | "offline";
 
 function restore(): Resume | undefined {
   try {
     const resume = JSON.parse(sessionStorage.getItem(storageKey) ?? "null");
+    if (typeof resume?.sessionId !== "string") return;
+    // Old snapshots mixed board updates with teacher speech. Replay the same
+    // lesson instead of attempting to split their already-concatenated text.
+    if (resume.version !== projectionVersion)
+      return { sessionId: resume.sessionId, timeline: emptyTimeline };
     if (
-      typeof resume?.sessionId === "string" &&
       Number.isSafeInteger(resume.timeline?.cursor) &&
       Array.isArray(resume.timeline.entries) &&
       Array.isArray(resume.timeline.questions)
@@ -36,7 +41,7 @@ function restore(): Resume | undefined {
 function remember(resume: Resume) {
   try {
     // Write cursor and its projection together. Never persist drafts or reveal payloads.
-    sessionStorage.setItem(storageKey, JSON.stringify(resume));
+    sessionStorage.setItem(storageKey, JSON.stringify({ ...resume, version: projectionVersion }));
   } catch {
     // A quota error leaves the previous snapshot and cursor consistent.
   }

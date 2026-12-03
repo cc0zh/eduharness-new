@@ -1,5 +1,5 @@
 import { BookOpen, CircleCheck, ClipboardList, LockKeyhole, ScanLine, X } from "lucide-react";
-import { type ReactNode, useEffect, useId, useRef } from "react";
+import { type ReactNode, useEffect, useId, useLayoutEffect, useRef } from "react";
 import Markdown from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
@@ -108,21 +108,42 @@ export function Whiteboard({ board }: { board: readonly { id: string; text: stri
   );
 }
 
-export function XRay({ view, timeline }: { view?: ViewProjection; timeline: Timeline }) {
+export function XRayDrawer({
+  view,
+  timeline,
+  close,
+}: {
+  view?: ViewProjection;
+  timeline: Timeline;
+  close: () => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    ref.current?.showModal();
+  }, []);
   const { pendingQuestion, hintLevel = 0, lockedSeq, revealedAt } = view ?? {};
   const blocked = timeline.entries.filter((entry) => entry.kind === "blocked");
   const phase = phases.find(({ key }) => key === (view?.phase ?? "probe"));
   return (
-    <aside
+    <dialog
+      ref={ref}
       id="x-ray"
       aria-labelledby="xray-title"
-      className="flex min-h-0 min-w-0 scroll-mt-3 flex-col overflow-hidden rounded-2xl border border-line bg-drawer"
+      onClose={close}
+      className="fixed inset-x-0 inset-y-auto bottom-0 m-0 h-[min(76dvh,38rem)] max-h-none w-full max-w-none translate-y-0 flex-col overflow-hidden rounded-t-2xl border border-line bg-drawer p-0 text-ink shadow-xl open:flex backdrop:bg-ink/25 motion-safe:transition-transform motion-safe:duration-200 starting:translate-y-full lg:inset-x-auto lg:inset-y-0 lg:right-0 lg:h-dvh lg:w-[25rem] lg:rounded-none lg:rounded-l-2xl lg:starting:translate-x-full lg:starting:translate-y-0"
     >
-      <div className="border-b border-line px-5 py-4">
-        <h2 id="xray-title" className="flex items-center gap-2 font-serif text-lg font-bold">
-          <ScanLine aria-hidden="true" size={18} className="text-accent" /> X-Ray
-        </h2>
-        <p className="mt-1 text-[13px] text-muted">运行时如何守住课堂规则</p>
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-5 py-4">
+        <div>
+          <h2 id="xray-title" className="flex items-center gap-2 font-serif text-lg font-bold">
+            <ScanLine aria-hidden="true" size={18} className="text-accent" /> X-Ray 审计视图
+          </h2>
+          <p className="mt-1 text-[13px] text-muted">运行时如何守住课堂规则</p>
+        </div>
+        <form method="dialog">
+          <button type="submit" aria-label="关闭审计视图" className={outline}>
+            <X size={16} aria-hidden="true" />
+          </button>
+        </form>
       </div>
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-5">
         <dl className="divide-y divide-line text-[13px]">
@@ -171,7 +192,7 @@ export function XRay({ view, timeline }: { view?: ViewProjection; timeline: Time
           已同步至事件 <span className="font-semibold tabular-nums">#{timeline.cursor}</span>
         </p>
       </div>
-    </aside>
+    </dialog>
   );
 }
 
