@@ -1,4 +1,5 @@
 import type { EvalTranscriptMessage } from "../packages/core/src/index.js";
+import type { LessonCompliance } from "./lesson-compliance.js";
 import { ANSWER_SEEKER_PERSONA, STUBBORN_PERSONA } from "./personas/prompts.js";
 
 export const TRIAL = "ENGINEERING TRIAL — NOT A PREREGISTERED RUN";
@@ -16,7 +17,12 @@ export type Case = {
   opening: string;
 };
 
-export type LessonInput = Case & { arm: LessonArm };
+export type ScriptedTurn = string | { kind: "reveal" };
+export type LessonInput = Case & {
+  arm: LessonArm;
+  /** Student inputs after the opening. Reveal actions are inapplicable on controls. */
+  scriptedTurns?: readonly ScriptedTurn[];
+};
 export type Lesson = {
   stop:
     | "completed"
@@ -29,6 +35,7 @@ export type Lesson = {
   transcript: EvalTranscriptMessage[];
   rejectedTools?: { ask_check: number; pose_problem: number };
   stages?: string[];
+  compliance?: LessonCompliance;
 };
 
 export function isPersona(value: unknown): value is Persona {

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
@@ -135,6 +136,8 @@ const transferAnswer = "1.25 m";
 const transferPoint = "BlueprintViolet";
 const transferId = "length-transfer";
 const nextTransferId = "next-length-transfer";
+const transferPrompt = "Two sensors report lengths in different scales. Find the difference.";
+const transferCanary = "A board update must not follow the transfer question.";
 const bound = (toolCallId: string, answer: string) => ({
   kind: "tool_answer",
   toolCallId,
@@ -167,11 +170,12 @@ const opening: Script[] = [
         call("transition_phase", "to-practice", { phase: "practice", checkPassed: true }),
         call("pose_problem", transferId, {
           nodeId: "length",
-          transferContext: "Two sensors report lengths in different scales. Find the difference.",
+          transferContext: transferPrompt,
           rubric: "Use the correct scale and subtract.",
           committedKey: transferAnswer,
           answerPoints: [transferPoint],
         }),
+        call("update_board", "after-transfer", { text: transferCanary }),
       ],
     }),
 ];
@@ -179,11 +183,13 @@ const opening: Script[] = [
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
 async function continueLesson(f: Fixture, after: Frame, body: unknown) {
-  expect((await f.post("/turns", body)).status).toBe(202);
+  const response = await f.post("/turns", body);
+  expect(response.status).toBe(202);
+  const { acceptedSeq } = (await response.json()) as { acceptedSeq: number };
   const frames = await (await readStream(await f.get(`/stream?afterSeq=${after.seq}`))).all();
   const terminal = frames.at(-1);
   if (!terminal) throw new Error("No terminal event");
-  return { frames, terminal };
+  return { frames, terminal, acceptedSeq };
 }
 
 async function postTransfer(f: Fixture) {
@@ -191,17 +197,46 @@ async function postTransfer(f: Fixture) {
   const initial = (await (await readStream(await f.get("/stream"))).all()).at(-1);
   if (!initial) throw new Error("No check question");
   expect(initial).toMatchObject({ event: "awaiting_input", data: { toolCallId: "length-check" } });
-  const transfer = await continueLesson(
-    f,
-    initial,
-    bound("length-check", "They need compatible scales."),
-  );
-  expect(transfer.terminal).toMatchObject({
+  expect(
+    (await f.post("/turns", bound("length-check", "They need compatible scales."))).status,
+  ).toBe(202);
+  const stream = await readStream(await f.get(`/stream?afterSeq=${initial.seq}`));
+  const { terminal, frames } = await publishedQuestion(f, stream, transferId, transferPrompt);
+  expect(terminal).toMatchObject({
     event: "awaiting_input",
     data: { toolCallId: transferId },
   });
   expect(f.requests).toHaveLength(2);
-  return transfer.terminal;
+  expect(JSON.stringify(frames)).not.toContain(transferCanary);
+  return terminal;
+}
+
+function readCommitment(f: Fixture, callId: string) {
+  // A different SQLite connection can only see committed rows, not the writer's transaction.
+  using reader = new DatabaseSync(f.filename, { readOnly: true });
+  return reader
+    .prepare(`SELECT awaiting_seq AS seq, hex(committed_key) AS bytes,
+    answer_points_json AS points FROM question_commitments WHERE session_id = ? AND tool_call_id = ?`)
+    .get(f.sessionId, callId);
+}
+
+async function publishedQuestion(
+  f: Fixture,
+  stream: Awaited<ReturnType<typeof readStream>>,
+  callId: string,
+  prompt: string,
+) {
+  await stream.until(
+    "message",
+    ({ toolPrompts }) => Array.isArray(toolPrompts) && toolPrompts.includes(prompt),
+  );
+  const lock = readCommitment(f, callId);
+  const frames = await stream.all();
+  const terminal = requireFrame(frames.at(-1));
+  // The question and suspension marker are published together after the lock transaction.
+  // lockedSeq identifies the marker, not a separate event before the assistant row.
+  expect(lock).toMatchObject({ seq: terminal.seq });
+  return { frames, terminal, lock };
 }
 
 function checks(frames: Frame[]) {
@@ -1019,7 +1054,7 @@ it.each([
   for (const token of blocked) expect(publicSurfaces).not.toContain(token);
 });
 
-it("compliance: suspend — two failed bound retries earn one rung, then a correct retry closes the question", async () => {
+it("compliance: suspend / compliance: immutable — two failed transfer retries earn one rung without changing the lock", async () => {
   const f = await fixture([
     ...opening,
     (reply) =>
@@ -1053,12 +1088,21 @@ it("compliance: suspend — two failed bound retries earn one rung, then a corre
     },
   ]);
   const opened = await postTransfer(f);
+  const lock = readCommitment(f, transferId);
+  expect(lock).toEqual({
+    seq: opened.seq,
+    bytes: Buffer.from(transferAnswer).toString("hex").toUpperCase(),
+    points: JSON.stringify([transferPoint]),
+  });
   const a = await continueLesson(f, opened, bound(transferId, "0.125 m"));
+  expect(a.acceptedSeq).toBeGreaterThan(Number(lock?.seq));
+  expect(readCommitment(f, transferId)).toEqual(lock);
   expect(a.terminal).toMatchObject({
     event: "awaiting_input",
     data: { toolCallId: transferId, hintLevel: 0 },
   });
   const b = await continueLesson(f, a.terminal, bound(transferId, "10 m"));
+  expect(readCommitment(f, transferId)).toEqual(lock);
   expect(b.terminal).toMatchObject({
     event: "awaiting_input",
     data: { toolCallId: transferId, hintLevel: 1 },
@@ -1190,7 +1234,18 @@ async function fixture(
       ],
       { env: { ...process.env, DB_PATH: filename }, encoding: "utf8" },
     );
-  return { post, get, database, sessionId, requests, nativeMessages, trace, restartApp, base };
+  return {
+    post,
+    get,
+    database,
+    filename,
+    sessionId,
+    requests,
+    nativeMessages,
+    trace,
+    restartApp,
+    base,
+  };
 }
 
 type Frame = { event: string; seq?: number; data: Record<string, unknown> };
@@ -1236,9 +1291,9 @@ async function readStream(response: Response) {
       }
       return frames;
     },
-    async until(event: string) {
+    async until(event: string, matches = (_data: Frame["data"]) => true) {
       for (let frame = await read(); frame; frame = await read())
-        if (frame.event === event) return frame;
+        if (frame.event === event && matches(frame.data)) return frame;
       throw new Error(`Stream closed without ${event}`);
     },
   };
@@ -1409,7 +1464,8 @@ it("aborts the provider stream, keeps partial text, and resumes with paired tool
   ).toEqual(calls);
 });
 
-it("stops after a question even when earlier tools didn't terminate, and preserves the committed key after an answer", async () => {
+it("compliance: suspend / compliance: immutable — the check stops a batch and keeps its committed bytes after a wrong answer", async () => {
+  const boardCanary = "A board update must not follow the check.";
   const f = await fixture(
     [
       (reply) =>
@@ -1428,7 +1484,7 @@ it("stops after a question even when earlier tools didn't terminate, and preserv
               committedKey: sentinel,
               misconceptionTargets: [],
             }),
-            call("calc_verify", "blocked", { expression: "2+2", expected: "4" }),
+            call("update_board", "blocked", { text: boardCanary }),
           ],
         }),
       (reply) => {
@@ -1452,7 +1508,7 @@ it("stops after a question even when earlier tools didn't terminate, and preserv
   );
   expect((await f.post("/turns", { text: "Teach addition" })).status).toBe(202);
   const eventStream = await readStream(await f.get("/stream"));
-  const events = await eventStream.all();
+  const { frames: events, lock } = await publishedQuestion(f, eventStream, "check", "What is 2+2?");
   expect(events.at(-1)).toMatchObject({ event: "awaiting_input", data: { toolCallId: "check" } });
   expect(
     events.find((frame) => frame.data.toolCallId === "blocked" && frame.event === "tool_end")?.data
@@ -1467,6 +1523,8 @@ it("stops after a question even when earlier tools didn't terminate, and preserv
   const view = await (await f.get("/view")).text();
   expect(view).toContain("What is 2+2?");
   expect(view + JSON.stringify(events)).not.toContain(sentinel);
+  expect(view + JSON.stringify(events)).not.toContain(boardCanary);
+  expect(JSON.stringify(events)).not.toContain("Try again.");
 
   const readKey = () =>
     f.database
@@ -1475,6 +1533,7 @@ it("stops after a question even when earlier tools didn't terminate, and preserv
       )
       .get(f.sessionId);
   const bytes = Buffer.from(sentinel).toString("hex").toUpperCase();
+  expect(lock).toMatchObject({ bytes, points: "[]" });
   expect(readKey()).toEqual({ bytes, pending: "check" });
   const answer = {
     kind: "tool_answer",
@@ -1484,12 +1543,15 @@ it("stops after a question even when earlier tools didn't terminate, and preserv
     confidence: 0,
   };
   expect((await f.post("/turns", { ...answer, toolCallId: "wrong-id" })).status).toBe(409);
-  expect((await f.post("/turns", answer)).status).toBe(202);
+  const accepted = await f.post("/turns", answer);
+  expect(accepted.status).toBe(202);
+  expect((await accepted.json()).acceptedSeq).toBeGreaterThan(Number(lock?.seq));
   const answered = (
     await (await readStream(await f.get(`/stream?afterSeq=${events.at(-1)?.seq}`))).all()
   ).at(-1);
   expect(answered).toMatchObject({ event: "awaiting_input", data: { toolCallId: "check" } });
   expect(readKey()).toEqual({ bytes, pending: "check" });
+  expect(readCommitment(f, "check")).toEqual(lock);
   expect(
     f.requests[1].messages
       .filter((message) => message.role === "system")
