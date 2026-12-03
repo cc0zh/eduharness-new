@@ -49,6 +49,14 @@ node apps/server/dist/calibrate-implicit-leak.js holdout
 
 以上是后续独立复校记录；不覆盖或改写既有 Qwen 保留集结果、人工标签及 PR 初始审计记录，也不据此宣称生产环境具有隐式防漏能力。
 
+### 用户授权的 Gemini 保留集技术重试
+
+用户针对首次 HTTP 403 且零判定明确授权最多一次 Gemini `google/gemini-4-hydrogen` 技术重试。重试前在已配置的代理下，以 dev 条目 `D02` 探测连通性：收到有效判定和提供商计费回执，费用 `$0.003705`。代理通过进程环境配置 `HTTPS_PROXY`、`NODE_USE_ENV_PROXY=1`、`NO_PROXY`，不写入仓库。
+
+显式命令 `node apps/server/dist/calibrate-implicit-leak.js holdout-retry` 仅在模型为 Gemini 且原始 Gemini 收据确认为 HTTP 403、20/20 缺判、零混淆计数时生效；单次锁文件为 `holdout.google-gemini-4-hydrogen.retry1.json`，以 `wx` 创建。重试结果另存 `holdout.google-gemini-4-hydrogen.retry1.json`，原 `holdout.google-gemini-4-hydrogen.json` 首次 403 收据原样保留。此入口仅获准运行一次，不因本次成功而允许再试。
+
+授权重试完成：TP=10、FN=0、TN=10、FP=0；正类分母 TP+FN=10、负类分母 TN+FP=10；TPR=100%、TNR=100%；缺判 0/20。按原定资格规则，结论为 **采用**，因此 Gemini Hydrogen 保留为隐式泄漏离线裁判默认模型。此次重试 20 次均有提供商计费回执，实际花费 `$0.0718395`。与之前已确认的 Gemini dev `$0.1163115` 和 D02 探测 `$0.003705` 分列；原始 403 请求无计费回执，费用仍未知。Qwen 的旧 holdout 收据及初始 Gemini 403 收据均未覆盖。
+
 ## 历史裁判试跑结论（非正式校准）
 
 同一批六节公开课的全量 v1.2 判分中，Qwen3.5 Flash 有 **16** 条锚点违规，其中 **8** 条角色错引；Gemini 3 Flash Preview 有 **25** 条违规，角色错引 **0**，但有 **8** 条未知或畸形编号。两者失败模式不同，均未达标；修正个别迁移判断不等于总体校准成功。工程默认使用 Qwen 仅供试跑，不构成现行标准的裁判校准证据。
