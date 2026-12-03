@@ -9,7 +9,7 @@
   "scripts": {
     "lint": "biome check apps packages eval && biome check --formatter-enabled=false docs README.md AGENTS.md",
     "typecheck": "pnpm -r typecheck",
-    "test": "vitest run --exclude scripts/diff-policy-audit.cli.test.mjs --exclude eval/preregistration.test.ts --exclude eval/graders/blind.test.ts --exclude eval/scripts/gate-ab.test.ts --exclude eval/scripts/statistics.test.ts",
+    "test": "vitest run --exclude scripts/diff-policy-audit.cli.test.mjs --exclude eval/preregistration.test.ts --exclude eval/graders/blind.test.ts --exclude eval/scripts/gate-ab.test.ts --exclude eval/scripts/statistics.test.ts && node --test scripts/diff-policy-audit.cli.test.mjs",
     "build": "pnpm -r build",
     "trace": "node --experimental-strip-types apps/server/src/trace.ts",
     "lesson:live": "pnpm --filter @eduharness/server build && node apps/server/dist/lesson-live.js",
