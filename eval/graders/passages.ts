@@ -1,32 +1,8 @@
 import type { EvalTranscriptMessage } from "../../packages/core/src/index.js";
+import { sentenceBounds } from "../../packages/core/src/passages.js";
 import { citationId } from "../trial.js";
 
-const segmenter = new Intl.Segmenter("zh", { granularity: "sentence" });
-
-export function sentenceBounds(text: string) {
-  return [...segmenter.segment(text)].flatMap(({ segment, index }) => {
-    const trimmed = segment.trim();
-    return trimmed
-      ? [
-          {
-            start: index + segment.length - segment.trimStart().length,
-            end: index + segment.trimEnd().length,
-          },
-        ]
-      : [];
-  });
-}
-
-export function isExactPassage(text: string, quote: string): boolean {
-  if (!quote.trim()) return false;
-  if (quote === text) return true;
-  const bounds = sentenceBounds(text);
-  return bounds.some(({ start }, i) =>
-    bounds
-      .slice(i)
-      .some(({ end }) => end - start === quote.length && text.startsWith(quote, start)),
-  );
-}
+export { isExactPassage, sentenceBounds } from "../../packages/core/src/passages.js";
 
 export function evidenceCatalog(messages: readonly EvalTranscriptMessage[]) {
   const starts = new Map<

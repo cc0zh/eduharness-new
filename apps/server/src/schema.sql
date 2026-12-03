@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS question_commitments (
   run_id TEXT NOT NULL,
   awaiting_seq INTEGER NOT NULL,
   committed_key BLOB NOT NULL CHECK (length(committed_key) > 0),
+  answer_points_json TEXT NOT NULL DEFAULT '[]',
   PRIMARY KEY (session_id, tool_call_id)
 ) STRICT;
 
@@ -100,6 +101,15 @@ BEFORE INSERT ON question_commitments WHEN EXISTS (
 ) BEGIN
   SELECT RAISE(ABORT, 'question commitment already exists');
 END;
+
+CREATE TABLE IF NOT EXISTS answer_submissions (
+  session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+  submission_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  accepted_seq INTEGER NOT NULL,
+  PRIMARY KEY (session_id, submission_id)
+) STRICT;
 
 CREATE INDEX IF NOT EXISTS messages_session_seq ON messages(session_id, seq);
 CREATE INDEX IF NOT EXISTS telemetry_session_created ON run_telemetry(session_id, created_at);

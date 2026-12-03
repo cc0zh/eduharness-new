@@ -18,7 +18,8 @@ describe("SQLite Day 0 schema", () => {
     try {
       database.exec(`INSERT INTO sessions (session_id, created_at, updated_at, phase, status)
         VALUES ('session', 1, 1, 'teach', 'active');
-        INSERT INTO question_commitments VALUES ('session', 'question', 'run', 1, x'00FF');`);
+        INSERT INTO question_commitments (session_id, tool_call_id, run_id, awaiting_seq, committed_key)
+        VALUES ('session', 'question', 'run', 1, x'00FF');`);
       expect(() => database.exec("DELETE FROM question_commitments")).toThrow("immutable");
       expect(() => database.exec("DELETE FROM sessions WHERE session_id = 'session'")).toThrow(
         "immutable",
@@ -44,6 +45,7 @@ describe("SQLite Day 0 schema", () => {
         .all()
         .map((row) => row.name);
       expect(tables).toEqual([
+        "answer_submissions",
         "compactions",
         "messages",
         "model_requests",

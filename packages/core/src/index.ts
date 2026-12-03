@@ -1,4 +1,5 @@
 export * from "./check-state.js";
+export * from "./hint-state.js";
 export * from "./phase-policy.js";
 export * from "./projections/to-eval.js";
 export * from "./projections/to-llm.js";

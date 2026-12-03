@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { projectEvalTranscript, projectView } from "../../../packages/core/src/index.js";
 import type { ServerRuntime } from "./agent-runtime.js";
+import { questionProjection, revealAnswer } from "./reveal.js";
 import { Runs, type Turn } from "./runs.js";
 import { isTerminal, SessionStore } from "./session-store.js";
 
@@ -35,11 +36,27 @@ export function createApp(database: DatabaseSync, runtime?: ServerRuntime) {
       const run = runs.abort(id);
       return run ? context.json(run, 202) : context.json({ error: "no_active_run" }, 409);
     })
+    .post("/api/sessions/:id/reveal", async (context) => {
+      const id = context.req.param("id");
+      const body = await parseObject(context.req.raw);
+      if (typeof body?.toolCallId !== "string" || !body.toolCallId.trim())
+        return context.json({ error: "invalid_question" }, 400);
+      const { code, body: response } = revealAnswer(
+        store,
+        id,
+        body.toolCallId,
+        !!runs.activeId(id),
+      );
+      context.header("Cache-Control", "no-store");
+      return context.json(response, code);
+    })
     .get("/api/sessions/:id/view", (context) => {
       const id = context.req.param("id");
       const session = store.session(id);
       if (!session) return context.json({ error: "session_not_found" }, 404);
-      return context.json(projectView(session, store.messages(id), session.arm));
+      return context.json(
+        projectView(session, store.messages(id), session.arm, questionProjection(store, session)),
+      );
     })
     .get("/api/sessions/:id/eval-transcript", (context) => {
       const id = context.req.param("id");
@@ -82,6 +99,8 @@ export function createApp(database: DatabaseSync, runtime?: ServerRuntime) {
             data: JSON.stringify({ sessionId: id, runId: target ?? null }),
           });
           let cursor = afterSeq;
+          let ended =
+            !!latest && isTerminal(latest.type) && latest.runId === target && latest.seq <= cursor;
           let lastSnapshot: string | undefined;
           let lastTool: string | undefined;
           while (!stream.aborted) {
@@ -89,23 +108,17 @@ export function createApp(database: DatabaseSync, runtime?: ServerRuntime) {
             const events = store.replay(id, cursor);
             for (const event of events) {
               if (stream.aborted) return;
+              if (ended && event.type !== "answer_revealed") return;
               await stream.writeSSE({
                 id: String(event.seq),
                 event: event.type,
                 data: JSON.stringify({ ...event.payload, seq: event.seq, runId: event.runId }),
               });
               cursor = event.seq;
-              if (isTerminal(event.type) && (!target || event.runId === target)) return;
+              if (isTerminal(event.type) && (!target || event.runId === target)) ended = true;
             }
             if (events.length) continue;
-            // A reconnect can start at the terminal event it already consumed.
-            if (
-              latest &&
-              isTerminal(latest.type) &&
-              latest.runId === target &&
-              latest.seq <= cursor
-            )
-              return;
+            if (ended) return;
 
             const snapshot = runs.snapshot(id);
             if (snapshot && (!target || snapshot.runId === target)) {
@@ -156,6 +169,8 @@ async function parseObject(
 
 function parseTurn(body?: Record<string, unknown>): Turn | undefined {
   if (!body) return;
+  if (body.kind === "help" && typeof body.toolCallId === "string" && body.toolCallId)
+    return { kind: "help", toolCallId: body.toolCallId };
   if (
     (body.kind === "message" || body.kind === undefined) &&
     typeof body.text === "string" &&
@@ -170,7 +185,9 @@ function parseTurn(body?: Record<string, unknown>): Turn | undefined {
     typeof body.answer === "string" &&
     typeof body.thinking === "string" &&
     typeof body.confidence === "number" &&
-    Number.isFinite(body.confidence)
+    Number.isFinite(body.confidence) &&
+    (body.submissionId === undefined ||
+      (typeof body.submissionId === "string" && /^[\w-]{1,128}$/u.test(body.submissionId)))
   ) {
     return {
       kind: body.kind,
@@ -178,6 +195,7 @@ function parseTurn(body?: Record<string, unknown>): Turn | undefined {
       answer: body.answer,
       thinking: body.thinking,
       confidence: body.confidence,
+      submissionId: body.submissionId,
     };
   }
 }

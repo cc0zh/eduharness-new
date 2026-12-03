@@ -1,24 +1,62 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  type HintLevel,
   type LessonArm,
   type LessonState,
   type NativeMessage,
   type PersistedMessage,
   type SessionRecord,
+  startHints,
   visibleToolText,
 } from "../../../packages/core/src/index.js";
+import type { MatchKind } from "./answer-leak.js";
 import { transaction } from "./database.js";
 
 export type Arm = LessonArm;
 export type Terminal = "run_end" | "run_aborted" | "run_error" | "awaiting_input";
 export type PendingQuestion = { toolCallId: string; toolName: "ask_check" | "pose_problem" };
+export type LearnerAction = "retry" | "request_hint" | "reveal" | "continue";
+type StoredCommitment = {
+  toolCallId: string;
+  runId: string;
+  seq: number;
+  bytes: Uint8Array;
+  pointsJson: string;
+};
 
 export type RunEvent =
   | { type: "run_start" | "run_end" | "run_aborted" }
   | { type: "run_abort_requested"; injected: boolean }
   | { type: "run_error"; reason?: "interrupted_by_restart" }
-  | ({ type: "awaiting_input" } & PendingQuestion)
+  | ({
+      type: "awaiting_input";
+      hintLevel?: HintLevel;
+      canReveal?: boolean;
+      actions: readonly LearnerAction[];
+    } & PendingQuestion)
+  | {
+      type: "hint_advanced";
+      toolCallId: string;
+      hintLevel: HintLevel;
+      reason: "help" | "failed_attempts";
+    }
+  | { type: "answer_revealed"; toolCallId: string; revealedAt: number }
+  | { type: "answer_failed"; toolCallId: string; consecutive: number }
+  | {
+      type: "answer_blocked";
+      toolCallId?: string;
+      messageSeq: number;
+      hintLevel: HintLevel;
+      actions: readonly LearnerAction[];
+    }
+  | {
+      type: "answer_check";
+      toolCallId: string;
+      messageSeq: number;
+      match?: MatchKind;
+      outcome: "clear" | "blocked_before_reveal" | "blocked_after_reveal";
+    }
   | { type: "tool_start"; toolCallId: string; toolName: string }
   | { type: "tool_end"; toolCallId: string; toolName: string; isError: boolean };
 
@@ -82,14 +120,18 @@ export class SessionStore {
     const { lessonJson, ...session } = row as unknown as Omit<StoredSession, "lesson"> & {
       lessonJson: string;
     };
+    const lesson: LessonState = {
+      completedChecks: [],
+      ...JSON.parse(lessonJson),
+      phase: session.phase,
+      committedKey: session.committedKey,
+    };
     return {
       ...session,
-      lesson: {
-        completedChecks: [],
-        ...JSON.parse(lessonJson),
-        phase: session.phase,
-        committedKey: session.committedKey,
-      },
+      lesson:
+        !lesson.hint && session.pendingToolCallId
+          ? { ...lesson, hint: startHints(session.pendingToolCallId) }
+          : lesson,
     };
   }
 
@@ -159,6 +201,13 @@ export class SessionStore {
             toolCallId: event.toolCallId,
             toolName: event.toolName,
             isError: event.type === "tool_end" ? event.isError : undefined,
+            ...(event.type === "awaiting_input"
+              ? {
+                  hintLevel: event.hintLevel,
+                  canReveal: event.canReveal,
+                  actions: event.actions,
+                }
+              : {}),
           }
         : event;
     this.database
@@ -167,24 +216,95 @@ export class SessionStore {
       .run(randomUUID(), sessionId, runId, seq, JSON.stringify(payload), Date.now());
   }
 
-  insertCommitment(sessionId: string, toolCallId: string, runId: string, seq: number, key: string) {
+  insertCommitment(
+    sessionId: string,
+    toolCallId: string,
+    runId: string,
+    seq: number,
+    key: string,
+    points: readonly string[] = [],
+  ) {
     this.database
       .prepare(`INSERT INTO question_commitments
-      (session_id, tool_call_id, run_id, awaiting_seq, committed_key) VALUES (?, ?, ?, ?, ?)`)
-      .run(sessionId, toolCallId, runId, seq, Buffer.from(key, "utf8"));
+      (session_id, tool_call_id, run_id, awaiting_seq, committed_key, answer_points_json) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(sessionId, toolCallId, runId, seq, Buffer.from(key, "utf8"), JSON.stringify(points));
   }
 
-  commitment(sessionId: string, toolCallId: string) {
+  commitment(sessionId: string, toolCallId?: string) {
     return this.database
-      .prepare(`SELECT run_id AS runId, awaiting_seq AS seq, committed_key AS bytes
-      FROM question_commitments WHERE session_id = ? AND tool_call_id = ?`)
-      .get(sessionId, toolCallId) as { runId: string; seq: number; bytes: Uint8Array } | undefined;
+      .prepare(`SELECT tool_call_id AS toolCallId, run_id AS runId, awaiting_seq AS seq,
+      committed_key AS bytes, answer_points_json AS pointsJson FROM question_commitments
+      WHERE session_id = ? ${toolCallId === undefined ? "ORDER BY awaiting_seq DESC LIMIT 1" : "AND tool_call_id = ?"}`)
+      .get(...(toolCallId === undefined ? [sessionId] : [sessionId, toolCallId])) as
+      | StoredCommitment
+      | undefined;
+  }
+
+  commitments(sessionId: string) {
+    return this.database
+      .prepare(`SELECT tool_call_id AS toolCallId, run_id AS runId, awaiting_seq AS seq,
+      committed_key AS bytes, answer_points_json AS pointsJson FROM question_commitments
+      WHERE session_id = ? ORDER BY awaiting_seq`)
+      .all(sessionId) as unknown as StoredCommitment[];
+  }
+
+  answerSubmission(sessionId: string, submissionId: string) {
+    return this.database
+      .prepare(`SELECT run_id AS runId, accepted_seq AS acceptedSeq, fingerprint
+      FROM answer_submissions WHERE session_id = ? AND submission_id = ?`)
+      .get(sessionId, submissionId) as
+      | { runId: string; acceptedSeq: number; fingerprint: string }
+      | undefined;
+  }
+
+  insertAnswerSubmission(
+    sessionId: string,
+    submissionId: string,
+    fingerprint: string,
+    runId: string,
+    seq: number,
+  ) {
+    this.database
+      .prepare(`INSERT INTO answer_submissions
+      (session_id, submission_id, fingerprint, run_id, accepted_seq) VALUES (?, ?, ?, ?, ?)`)
+      .run(sessionId, submissionId, fingerprint, runId, seq);
+  }
+
+  hasAnswerResult(sessionId: string, toolCallId: string): boolean {
+    return !!this.database
+      .prepare(`SELECT 1 FROM messages WHERE session_id = ? AND role = 'toolResult'
+      AND json_extract(native_json, '$.toolCallId') = ? AND json_extract(native_json, '$.isError') = 0 LIMIT 1`)
+      .get(sessionId, toolCallId);
+  }
+
+  commitmentMetadata(sessionId: string, toolCallId?: string) {
+    return this.database
+      .prepare(`SELECT tool_call_id AS toolCallId, run_id AS runId, awaiting_seq AS seq
+      FROM question_commitments WHERE session_id = ? ${toolCallId === undefined ? "ORDER BY awaiting_seq DESC LIMIT 1" : "AND tool_call_id = ?"}`)
+      .get(...(toolCallId === undefined ? [sessionId] : [sessionId, toolCallId])) as
+      | { toolCallId: string; runId: string; seq: number }
+      | undefined;
+  }
+
+  reveals(sessionId: string) {
+    const rows = this.database
+      .prepare(`SELECT payload_json AS payload FROM run_telemetry
+      WHERE session_id = ? AND json_extract(payload_json, '$.type') = 'answer_revealed' ORDER BY seq`)
+      .all(sessionId);
+    return rows.map((row) => {
+      const { toolCallId, revealedAt } = JSON.parse(String(row.payload)) as Extract<
+        RunEvent,
+        { type: "answer_revealed" }
+      >;
+      return { toolCallId, revealedAt };
+    });
   }
 
   latestRun(sessionId: string) {
     const row = this.database
       .prepare(`SELECT run_id AS runId, seq, json_extract(payload_json, '$.type') AS type
-      FROM run_telemetry WHERE session_id = ? AND seq IS NOT NULL ORDER BY seq DESC LIMIT 1`)
+      FROM run_telemetry WHERE session_id = ? AND seq IS NOT NULL
+        AND json_extract(payload_json, '$.type') != 'answer_revealed' ORDER BY seq DESC LIMIT 1`)
       .get(sessionId);
     return row && { runId: String(row.runId), seq: Number(row.seq), type: String(row.type) };
   }
@@ -248,7 +368,11 @@ export class SessionStore {
             payload: publicMessage(messageId, message, failed),
           };
         }
-        const { type, ...data } = JSON.parse(String(payload)) as RunEvent;
+        const {
+          type,
+          instruction: _oldInstruction,
+          ...data
+        } = JSON.parse(String(payload)) as RunEvent & { instruction?: string };
         return { seq: Number(seq), runId, type, payload: data };
       });
   }

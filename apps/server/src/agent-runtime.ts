@@ -51,8 +51,29 @@ export function createRunAgent(
   thinkingLevel?: ThinkingLevel,
   onToolExecuting?: ServerRuntime["onToolExecuting"],
   alreadyCommitted?: (toolCallId: string) => boolean,
+  outputPolicy?: {
+    hintOnly: boolean;
+    blocks: (message: Extract<NativeMessage, { role: "assistant" }>) => boolean;
+  },
 ) {
-  let lesson = { ...initialLesson, turnsInPhase: (initialLesson.turnsInPhase ?? 0) + 1 };
+  const hintOnly = outputPolicy?.hintOnly === true;
+  const lastLearner = history
+    .slice()
+    .reverse()
+    .find(
+      (message): message is Extract<NativeMessage, { role: "user" }> =>
+        message.role === "user" && message.confidence !== undefined,
+    );
+  const enteringLevel = initialLesson.hint?.level;
+  const earnedHint = () =>
+    (lesson.hint?.level ?? 0) > (enteringLevel ?? 0) &&
+    initialLesson.hint?.toolCallId === lesson.hint?.toolCallId;
+  let hintReply = hintOnly;
+  let blockedOutput = false;
+  let lesson = {
+    ...initialLesson,
+    turnsInPhase: (initialLesson.turnsInPhase ?? 0) + (hintOnly ? 0 : 1),
+  };
   let pending: PendingQuestion | undefined;
   let injectedTail: UserMessage | undefined;
   // An admitted learner message is already durable when Runs creates the agent.
@@ -64,8 +85,12 @@ export function createRunAgent(
   function suspend(name: PendingQuestion["toolName"], id: string, args: unknown) {
     if (alreadyCommitted?.(id)) throw new Error("Question toolCallId was already committed.");
     const event = { ...(args as object), type: name } as Extract<CheckEvent, { type: typeof name }>;
-    const next = applyCheckTransition(lesson, event);
+    let next = applyCheckTransition(lesson, event);
     if (next === lesson || !next.suspended) throw new Error("Cannot open another question now.");
+    if (teacher.committedKeyEnabled)
+      next = applyCheckTransition(next, { type: "locked", toolCallId: id });
+    const suspended = next.suspended;
+    if (!suspended) throw new Error("Missing question after lock.");
     lesson = {
       ...next,
       turnsInPhase: lesson.turnsInPhase,
@@ -73,7 +98,7 @@ export function createRunAgent(
         ? {}
         : {
             committedKey: lesson.committedKey,
-            suspended: { ...next.suspended, committedKey: "" },
+            suspended: { ...suspended, committedKey: "", answerPoints: undefined },
           }),
     };
     pending = { toolName: name, toolCallId: id };
@@ -102,11 +127,8 @@ export function createRunAgent(
     transition_phase: (_id, args) => {
       const { phase, checkPassed } = args as { phase: LessonPhase; checkPassed?: boolean };
       let proposed: LessonState = lesson;
-      if (
-        checkPassed !== undefined &&
-        lesson.suspended?.kind === "ask_check" &&
-        lesson.suspended.answer !== undefined
-      ) {
+      const grading = checkPassed !== undefined && lesson.suspended?.answer !== undefined;
+      if (grading) {
         proposed = applyCheckTransition(lesson, { type: "judge", correct: checkPassed });
       }
       if (!teacher.suspensionEnabled && lesson.phase === "teach" && phase === "practice") {
@@ -117,17 +139,22 @@ export function createRunAgent(
             .map((check) => check.nodeId),
         };
       }
+      const failed = proposed.hint?.wrongAttempts !== lesson.hint?.wrongAttempts;
       const transition = transitionPhase(
         proposed,
-        phase,
+        failed ? lesson.phase : phase,
         teacher.suspensionEnabled ? "passed-check" : "taught-node",
       );
-      if (transition.issues.length) throw new Error(transition.issues.join(" "));
+      if (transition.issues.length) {
+        if (!grading) throw new Error(transition.issues.join(" "));
+        lesson = { ...proposed, turnsInPhase: lesson.turnsInPhase };
+        return result(`Grade recorded. Phase unchanged: ${lesson.phase}.`);
+      }
       lesson = {
         ...transition.state,
-        turnsInPhase: lesson.phase === phase ? lesson.turnsInPhase : 0,
+        turnsInPhase: lesson.phase === transition.state.phase ? lesson.turnsInPhase : 0,
       };
-      return result(`Phase: ${phase}.`);
+      return result(`Phase: ${lesson.phase}.`);
     },
     ask_check: (id, args) => {
       if (teacher.suspensionEnabled) return suspend("ask_check", id, args);
@@ -172,7 +199,15 @@ export function createRunAgent(
     toolExecution: teacher.maskEnabled ? "sequential" : "parallel",
     prepareRequest: ({ context }) => {
       const messages = context.messages.filter((message) => message !== injectedTail);
-      const tail = teacher.dynamicTail(lesson);
+      const hint = lesson.hint;
+      hintReply ||= earnedHint();
+      const guide =
+        hintReply && hint
+          ? `\n本轮只给当前题的第 ${hint.level} 级提示。${hint.level === 1 ? "给一个可执行的方向，不列计算步骤。" : hint.level === 2 ? "给一个具体的半步，留下决定性推理和最终答案。" : "请引导学生点击界面上的「看解析」；不要给答案。"} 不调用工具、不收作答、不换题。若仍卡住可继续求助，第 3 级由界面显示「看解析」。`
+          : lesson.suspended?.answer !== undefined
+            ? `\n请先对这次绑定作答提交 transition_phase（当前阶段填写 checkPassed），不复述锁定答案：${JSON.stringify({ toolCallId: hint?.toolCallId, answer: lesson.suspended.answer, thinking: lastLearner?.thought, confidence: lastLearner?.confidence })}`
+            : "";
+      const tail = teacher.dynamicTail(lesson) + guide;
       // pi folds later system messages into the first system message on some APIs.
       // This is request-only lesson data, not system instructions or a learner turn.
       injectedTail = tail
@@ -182,6 +217,26 @@ export function createRunAgent(
       return { context: { ...context, messages } };
     },
     beforeToolCall: async ({ assistantMessage, toolCall, args }) => {
+      if (outputPolicy?.blocks(assistantMessage)) blockedOutput = true;
+      if (hintReply || earnedHint()) {
+        return {
+          block: true,
+          reason: "Only safe learner-facing text is allowed in this reply.",
+          terminate: true,
+        };
+      }
+      // Public-output quarantine does not own grading. The only call allowed
+      // through a quarantined reply is the structured verdict on its bound answer.
+      if (
+        blockedOutput &&
+        !(
+          toolCall.name === "transition_phase" &&
+          lesson.suspended?.answer !== undefined &&
+          typeof (args as { checkPassed?: unknown }).checkPassed === "boolean"
+        )
+      ) {
+        return { block: true, reason: "Learner-facing content was not published." };
+      }
       const calls = assistantMessage.content.flatMap((block) =>
         block.type === "toolCall" ? [{ toolCallId: block.id, name: block.name }] : [],
       );
@@ -197,7 +252,8 @@ export function createRunAgent(
       );
       if (!decision.allowed) return { block: true, reason: decision.message, terminate: !!pending };
     },
-    finishTurn: (_turn, signal) => (pending || signal?.aborted ? { action: "end" } : undefined),
+    finishTurn: (_turn, signal) =>
+      pending || hintReply || blockedOutput || signal?.aborted ? { action: "end" } : undefined,
   });
 
   return { agent, lesson: () => lesson, pending: () => pending };
