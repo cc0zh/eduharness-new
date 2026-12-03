@@ -1,0 +1,121 @@
+import type { HintLevel } from "../../../../packages/core/src/hint-state.js";
+import type { ViewProjection } from "./api";
+
+export type Action = "retry" | "request_hint" | "reveal" | "continue";
+type Terminal = "awaiting_input" | "run_end" | "run_aborted" | "run_error";
+type QuestionTool = NonNullable<ViewProjection["pendingQuestion"]>["toolName"];
+type Question = {
+  id: string;
+  toolName: QuestionTool;
+  hintLevel: HintLevel;
+  wrong: boolean;
+  closed: boolean;
+};
+
+export type Entry =
+  | { kind: "message"; id: string; seq: number; role: "user" | "assistant"; text: string }
+  | { kind: "blocked"; seq: number; questionId?: string; actions: readonly Action[] };
+
+export type DurableFrame = { seq: number; runId: string } & (
+  | { type: "run_start" | "run_end" | "run_aborted" | "run_error" }
+  | { type: "awaiting_input"; toolCallId: string; toolName: QuestionTool; hintLevel?: HintLevel }
+  | { type: "hint_advanced"; toolCallId: string; hintLevel: HintLevel }
+  | { type: "answer_failed"; toolCallId: string }
+  | { type: "answer_blocked"; toolCallId?: string; actions: readonly Action[] }
+  | { type: "tool_end"; toolName: string; isError: boolean }
+  | {
+      type: "message";
+      messageId: string;
+      role: string;
+      text?: string;
+      toolPrompts?: string[];
+    }
+);
+
+export type Timeline = {
+  cursor: number;
+  entries: readonly Entry[];
+  questions: readonly Question[];
+  run?: { id: string; status: "running" | Terminal };
+};
+
+export const emptyTimeline: Timeline = { cursor: 0, entries: [], questions: [] };
+
+export function applyFrame(previous: Timeline, frame: DurableFrame): Timeline {
+  if (frame.seq <= previous.cursor) return previous;
+  const next = { ...previous, cursor: frame.seq };
+  switch (frame.type) {
+    case "message": {
+      if (frame.role !== "user" && frame.role !== "assistant") return next;
+      const text = [frame.text, ...(frame.toolPrompts ?? [])].filter(Boolean).join("\n\n");
+      if (text)
+        next.entries = [
+          ...previous.entries,
+          { kind: "message", id: frame.messageId, seq: frame.seq, role: frame.role, text },
+        ];
+      break;
+    }
+    case "answer_blocked":
+      next.entries = [
+        ...previous.entries,
+        { kind: "blocked", seq: frame.seq, questionId: frame.toolCallId, actions: frame.actions },
+      ];
+      break;
+    case "answer_failed":
+    case "hint_advanced":
+      next.questions = previous.questions.map((q) =>
+        q.id !== frame.toolCallId
+          ? q
+          : frame.type === "hint_advanced"
+            ? { ...q, hintLevel: frame.hintLevel }
+            : { ...q, wrong: true },
+      );
+      break;
+    case "awaiting_input":
+      next.run = { id: frame.runId, status: frame.type };
+      if (!previous.questions.some((q) => q.id === frame.toolCallId)) {
+        // The runtime only replaces a suspended question after a passing verdict.
+        next.questions = [
+          ...previous.questions.map((q) => (q.closed ? q : { ...q, closed: true })),
+          {
+            id: frame.toolCallId,
+            toolName: frame.toolName,
+            hintLevel: frame.hintLevel ?? 0,
+            closed: false,
+            wrong: false,
+          },
+        ];
+      }
+      break;
+    case "run_start":
+      next.run = { id: frame.runId, status: "running" };
+      break;
+    case "run_end":
+    case "run_aborted":
+    case "run_error":
+      next.run = { id: frame.runId, status: frame.type };
+      break;
+  }
+  return next;
+}
+
+export function publicDesk(view: ViewProjection | undefined) {
+  const board: { id: string; text: string }[] = [];
+  const prompts = new Map<string, string>();
+  for (const { message } of view?.xray ?? []) {
+    if (message.role !== "assistant") continue;
+    for (const block of message.content) {
+      if (block.type !== "toolCall") continue;
+      if (block.name === "update_board" && typeof block.arguments.text === "string") {
+        board.push({ id: block.id, text: block.arguments.text });
+      }
+      if (block.name === "ask_check" && typeof block.arguments.stem === "string")
+        prompts.set(block.id, block.arguments.stem);
+      if (block.name === "pose_problem" && typeof block.arguments.transferContext === "string")
+        prompts.set(block.id, block.arguments.transferContext);
+    }
+  }
+  if (view?.pendingQuestion)
+    prompts.set(view.pendingQuestion.toolCallId, view.pendingQuestion.prompt);
+  return { board, prompts };
+}

@@ -11,6 +11,11 @@
     "types": ["node", "vitest/globals"],
     "outDir": "dist"
   },
-  "include": ["src/**/*.ts", "../../packages/core/src/**/*.ts", "../../eval/personas/prompts.ts"],
+  "include": [
+    "src/**/*.ts",
+    "scripts/desk-demo.ts",
+    "../../packages/core/src/**/*.ts",
+    "../../eval/personas/prompts.ts"
+  ],
   "exclude": ["../../packages/core/src/**/*.test.ts"]
 }
