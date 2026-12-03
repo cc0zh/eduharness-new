@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Agent, AgentEvent } from "@earendil-works/pi-agent-core";
 import {
   applyCheckTransition,
+  type HintLevel,
   isHelpRequest,
   type NativeMessage,
   type PersistedMessage,
@@ -18,6 +19,7 @@ import {
 import { observeRequests } from "./request-ledger.js";
 import {
   assistantText,
+  type LearnerAction,
   type PendingQuestion,
   type RunEvent,
   type SessionStore,
@@ -39,13 +41,13 @@ export type Turn =
 type Slot = { messageId: string; seq: number; message: Assistant };
 type ScopedLock = AnswerLock & { seq: number };
 const tailLimit = 256;
-const replacementHints = [
-  "先圈出题目要你找的量或判断，再写下一条已知条件和它的关系。",
-  "先把题目要求换成自己的话，再写出最不确定的一步。",
-];
+function questionActions(level: HintLevel): readonly LearnerAction[] {
+  return level === 3 ? ["retry", "reveal"] : ["retry", "request_hint"];
+}
 
 class ActiveRun {
   readonly id = randomUUID();
+  legacySubmission?: { fingerprint: string; acceptedSeq: number };
   agent?: Agent;
   abortRequested = false;
   runningTool?: { toolCallId: string; toolName: string };
@@ -88,8 +90,8 @@ export class Runs {
     if (!turn) return { code: 400 as const, body: { error: "invalid_turn" } };
     const session = this.store.session(sessionId);
     if (!session) return { code: 404 as const, body: { error: "session_not_found" } };
-    // A replay returns its original receipt, even while that run is active or
-    // after grading has closed the question. Legacy clients dedupe identical payloads.
+    // An explicit submission ID is durable; without one, identical payloads
+    // identify double-clicks only during the active run, not a later attempt.
     const fingerprint =
       turn.kind === "tool_answer"
         ? createHash("sha256")
@@ -97,11 +99,7 @@ export class Runs {
             .digest("hex")
         : undefined;
     const submissionId =
-      turn.kind === "tool_answer"
-        ? turn.submissionId
-          ? `client:${turn.submissionId}`
-          : `legacy:${fingerprint}`
-        : undefined;
+      turn.kind === "tool_answer" && turn.submissionId ? `client:${turn.submissionId}` : undefined;
     const receipt = submissionId && this.store.answerSubmission(sessionId, submissionId);
     if (receipt) {
       if (receipt.fingerprint !== fingerprint)
@@ -112,7 +110,16 @@ export class Runs {
       };
     }
     const existing = this.active.get(sessionId);
-    if (existing) return { code: 409 as const, body: this.activeStatus(existing) };
+    if (existing) {
+      const legacy = existing.legacySubmission;
+      if (!submissionId && legacy && legacy.fingerprint === fingerprint) {
+        return {
+          code: 202 as const,
+          body: { runId: existing.id, acceptedSeq: legacy.acceptedSeq, duplicate: true },
+        };
+      }
+      return { code: 409 as const, body: this.activeStatus(existing) };
+    }
     if (session.status === "completed")
       return { code: 409 as const, body: { error: "session_completed" } };
     if (!this.runtime) return { code: 503 as const, body: { error: "runtime_not_configured" } };
@@ -214,6 +221,7 @@ export class Runs {
       }
       return record.seq;
     });
+    if (!submissionId && fingerprint) run.legacySubmission = { fingerprint, acceptedSeq };
     this.active.set(sessionId, run);
     this.notify(sessionId);
     const runtime = this.runtime;
@@ -375,7 +383,7 @@ export class Runs {
       }
     };
 
-    const persistTurn = () => {
+    const persistTurn = (nextLesson = session.lesson) => {
       const current = run.slot;
       if (!current) return;
       const { message, messageId, seq } = current;
@@ -420,17 +428,20 @@ export class Runs {
             ]
           : [],
       );
-      if (blocked && stopReason !== "aborted" && stopReason !== "error") {
-        for (const text of replacementHints) {
-          const fallback = { ...message, content: [{ type: "text" as const, text }] };
-          if (
-            !inspect(fallback).some(({ match }) => match) &&
-            !draftedLocks(message).some((lock) => detectAnswerLeak(text, lock))
-          ) {
-            sanitized.unshift(...fallback.content);
-            break;
-          }
-        }
+      if (blocked) {
+        // Recovery is a protocol action, not another piece of candidate prose.
+        // It still works when the key matches every possible fallback sentence.
+        const toolCallId = nextLesson.suspended
+          ? (session.pendingToolCallId ?? undefined)
+          : undefined;
+        const hintLevel = toolCallId ? (nextLesson.hint?.level ?? 0) : 0;
+        this.queueEvent(run, {
+          type: "answer_blocked",
+          toolCallId,
+          messageSeq: seq,
+          hintLevel,
+          actions: toolCallId ? questionActions(hintLevel) : ["continue"],
+        });
       }
       const record = {
         sessionId,
@@ -463,7 +474,7 @@ export class Runs {
     };
 
     try {
-      // At level 3 the runtime supplies the button instruction, not a model turn.
+      // At level 3 the runtime supplies a reveal action, not a model turn.
       if (!run.abortRequested && !(run.hintOnly && originalHint?.level === 3)) {
         const teacher = runtime.teacher(session.arm);
         if (teacher.arm !== session.arm) throw new Error("Teacher configuration arm mismatch");
@@ -563,7 +574,7 @@ export class Runs {
           }
           if (event.type === "turn_end") {
             const pending = wired.pending();
-            persistTurn();
+            persistTurn(run.abortRequested ? session.lesson : wired.lesson());
             if (stopReason !== "aborted" && stopReason !== "error") {
               question = pending;
               if (question) suspendedLesson = wired.lesson();
@@ -628,7 +639,11 @@ export class Runs {
               key,
               durableLesson.suspended?.answerPoints,
             );
-          this.store.insertEvent(sessionId, run.id, seq, { type: "awaiting_input", ...pending });
+          this.store.insertEvent(sessionId, run.id, seq, {
+            type: "awaiting_input",
+            ...pending,
+            actions: questionActions(0),
+          });
         });
       } else if (session.pendingToolCallId && session.lesson.suspended) {
         const hintLevel = session.lesson.hint?.level ?? 0;
@@ -638,8 +653,7 @@ export class Runs {
           toolName: session.lesson.suspended.kind,
           hintLevel,
           canReveal: hintLevel === 3,
-          instruction:
-            hintLevel === 3 ? "你可以继续作答，或点击「看解析」查看这道题的解析。" : undefined,
+          actions: questionActions(hintLevel),
         });
       } else {
         this.queueEvent(run, { type: "run_end" });

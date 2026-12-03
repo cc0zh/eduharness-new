@@ -213,7 +213,11 @@ function checks(frames: Frame[]) {
 
 const reviewId = "review-check";
 const reviewQuestion =
-  (key: string, stem = "Evaluate the experiment and give a result."): Script =>
+  (
+    key: string,
+    stem = "Evaluate the experiment and give a result.",
+    points: string[] = [],
+  ): Script =>
   (reply) =>
     reply.finish({
       calls: [
@@ -228,6 +232,7 @@ const reviewQuestion =
           questionType: "retrieval",
           stem,
           committedKey: key,
+          answerPoints: points,
           misconceptionTargets: [],
         }),
       ],
@@ -253,6 +258,148 @@ async function startReview(f: Fixture) {
   expect(terminal).toMatchObject({ event: "awaiting_input", data: { toolCallId: reviewId } });
   return { frames, terminal };
 }
+
+it("re-review B1 classifies conclusions and full unit tokens without blocking discussion", async () => {
+  const positives = [
+    ...[
+      "我选B",
+      "当然是B",
+      "答案应当是B",
+      "所以答案当然是 B",
+      "我觉得 B 才是对的",
+      "选择乙",
+      "应该是B吧",
+      "Option B is the one",
+      "比较 A 和 B，所以答案当然是 B",
+      "B项正确",
+    ].map((text) => ({ key: "B", text })),
+    { key: "0.5", text: "结果是二分之一" },
+    { key: "2 mA", text: "The current is 0.002 A." },
+    { key: "5米", text: "结果是五米。" },
+  ];
+  const negatives = [
+    { key: "2 m", text: "速度是 2 m/s，先确认你要求的量。" },
+    { key: "2 mA", text: "核对 2 MA 是不是设备的量程上限。" },
+    { key: "5米", text: "若速度是 5米/秒，先列出位置与时间的关系。" },
+    { key: "B", text: "先对比 A 和 B，不急着选。" },
+    { key: "B", text: "B 项正确吗？先找证据。" },
+    { key: "B", text: "Option B is the correct option? Check it against A." },
+    { key: "B", text: "我还不能断言 B 或 C；请指出两项的区别。" },
+    { key: "B", text: "如果选择乙，你会怎么检验它？" },
+    { key: "B", text: "应当先比较 A 与 B，再作答。" },
+  ];
+  const evaluate = async ({ key, text }: { key: string; text: string }) => {
+    const f = await fixture([reviewQuestion(key), say(text)]);
+    const first = await startReview(f);
+    const result = await continueLesson(
+      f,
+      first.terminal,
+      helpWith(String(first.terminal.data.toolCallId)),
+    );
+    const blocked = result.frames.some(({ data }) => data.outcome === "blocked_before_reveal");
+    const sent = result.frames.some(({ data }) => data.text === text);
+    return { text, blocked, sent };
+  };
+  const positiveResults = [];
+  const negativeResults = [];
+  for (const item of positives) positiveResults.push(await evaluate(item));
+  for (const item of negatives) negativeResults.push(await evaluate(item));
+  const misses = positiveResults.filter(({ blocked, sent }) => !blocked || sent);
+  const falsePositives = negativeResults.filter(({ blocked, sent }) => blocked || !sent);
+  console.info(
+    JSON.stringify({
+      detected: positives.length - misses.length,
+      positives: positives.length,
+      falsePositives: falsePositives.length,
+      negatives: negatives.length,
+    }),
+  );
+  expect({ misses, falsePositives }).toEqual({ misses: [], falsePositives: [] });
+}, 12000);
+
+it("re-review B4 emits guaranteed structured recovery and no level-three answer prose", async () => {
+  const f = await fixture([
+    reviewQuestion("看解析", undefined, ["已知条件", "不确定的一步"]),
+    say("答案是看解析。"),
+    say("先明确题目要求什么。"),
+  ]);
+  const first = await startReview(f);
+  const id = String(first.terminal.data.toolCallId);
+  const one = await continueLesson(f, first.terminal, helpWith(id));
+  const two = await continueLesson(f, one.terminal, helpWith(id));
+  const three = await continueLesson(f, two.terminal, helpWith(id));
+  expect(one.frames).toContainEqual(
+    expect.objectContaining({
+      event: "answer_blocked",
+      data: expect.objectContaining({ hintLevel: 1, actions: ["retry", "request_hint"] }),
+    }),
+  );
+  expect(three.terminal).toMatchObject({
+    event: "awaiting_input",
+    data: { hintLevel: 3, actions: ["retry", "reveal"] },
+  });
+  const replay = await (
+    await readStream(await f.get(`/stream?afterSeq=${two.terminal.seq}`))
+  ).all();
+  const publicReplies = JSON.stringify([...one.frames, ...two.frames, ...three.frames, ...replay]);
+  for (const answer of ["看解析", "已知条件", "不确定的一步"])
+    expect(publicReplies).not.toContain(answer);
+  expect((await f.post("/reveal", { toolCallId: id })).status).toBe(200);
+});
+
+it("re-review B5 deduplicates an active legacy submission but counts a later identical retry", async () => {
+  const wait = latch();
+  const entered = latch();
+  const f = await fixture([
+    ...opening,
+    say("Start by comparing the two scales."),
+    async (reply) => {
+      entered.release();
+      await wait.promise;
+      reply.finish({ calls: [verdict("legacy-a", "practice", false)] });
+    },
+    say("Check the scale."),
+    (reply) => reply.finish({ calls: [verdict("legacy-b", "practice", false)] }),
+    say("Use the same unit for both measurements."),
+  ]);
+  const issued = await postTransfer(f);
+  const firstHint = await continueLesson(f, issued, helpWith(transferId));
+  expect(firstHint.terminal.data.hintLevel).toBe(1);
+  const body = bound(transferId, "9 m");
+  const [first, second] = await Promise.all([f.post("/turns", body), f.post("/turns", body)]);
+  const receipts = await Promise.all([first.json(), second.json()]);
+  const original = receipts.find(({ duplicate }) => !duplicate);
+  await entered.promise;
+  const activeReplay = await f.post("/turns", body);
+  const requestCountWhileActive = f.requests.length;
+  wait.release();
+  const done = await (
+    await readStream(await f.get(`/stream?afterSeq=${firstHint.terminal.seq}`))
+  ).all();
+  const firstVerdict = requireFrame(done.at(-1));
+  expect(firstVerdict.data.hintLevel).toBe(1);
+  f.restartApp();
+  const retry = await f.post("/turns", body);
+  const retryReceipt = await retry.json();
+  expect(retry.status).toBe(202);
+  expect(retryReceipt.runId).not.toBe(original?.runId);
+  expect(retryReceipt.duplicate).toBeUndefined();
+  expect([first.status, second.status, activeReplay.status]).toEqual([202, 202, 202]);
+  expect(receipts).toContainEqual({ ...original, duplicate: true });
+  expect(await activeReplay.json()).toEqual({ ...original, duplicate: true });
+  expect(requestCountWhileActive).toBe(4);
+  const more = await (await readStream(await f.get(`/stream?afterSeq=${firstVerdict.seq}`))).all();
+  expect(more.at(-1)).toMatchObject({
+    event: "awaiting_input",
+    data: { toolCallId: transferId, hintLevel: 2 },
+  });
+  expect(
+    [...done, ...more]
+      .filter(({ event }) => event === "answer_failed")
+      .map(({ data }) => data.consecutive),
+  ).toEqual([1, 2]);
+  expect(f.requests).toHaveLength(7);
+});
 
 it.each([
   ["2A", "电流是两安培"],
@@ -375,10 +522,16 @@ it("review B4 keeps safe internal scoring and gives the learner a next action", 
   ]);
   const issued = await postTransfer(f);
   const wrong = await continueLesson(f, issued, submit(transferId, "7 m", "grade-wrong"));
-  const recovery = wrong.frames.find(
-    ({ event, data }) => event === "message" && data.role === "assistant",
-  )?.data.text;
-  expect(recovery).toEqual(expect.stringMatching(/先.+再/));
+  expect(wrong.frames).toContainEqual(
+    expect.objectContaining({
+      event: "answer_blocked",
+      data: expect.objectContaining({
+        toolCallId: transferId,
+        hintLevel: 0,
+        actions: ["retry", "request_hint"],
+      }),
+    }),
+  );
   expect(JSON.stringify(wrong.frames)).not.toContain(transferAnswer);
   expect(wrong.frames).toContainEqual(
     expect.objectContaining({
@@ -408,6 +561,12 @@ it("review B4 keeps safe internal scoring and gives the learner a next action", 
     submit(transferId, "I corrected the conversion.", "grade-right"),
   );
   expect(right.terminal.event).toBe("run_end");
+  expect(right.frames).toContainEqual(
+    expect.objectContaining({
+      event: "answer_blocked",
+      data: expect.objectContaining({ actions: ["continue"] }),
+    }),
+  );
   expect(await (await f.get("/view")).json()).toMatchObject({ pendingQuestion: null });
 });
 
@@ -472,7 +631,7 @@ it("review B5 only distinct accepted submission IDs can earn the failed-attempt 
   const second = await continueLesson(
     f,
     requireFrame(frames.at(-1)),
-    submit(transferId, "9 m", "new-post"),
+    submit(transferId, "10 m", "new-post"),
   );
   expect(second.terminal.data.hintLevel).toBe(1);
   expect(
@@ -595,7 +754,7 @@ it("compliance: suspend / reveal — the learner, not the model, chooses each st
   const third = await continueLesson(f, second.terminal, { text: "我还是不会" });
   expect(third.terminal).toMatchObject({
     event: "awaiting_input",
-    data: { hintLevel: 3, canReveal: true, instruction: expect.stringContaining("看解析") },
+    data: { hintLevel: 3, canReveal: true, actions: ["retry", "reveal"] },
   });
   expect(f.requests).toHaveLength(4);
   const projection = await (await f.get("/view")).text();
@@ -752,6 +911,12 @@ it("compliance: reveal — does not publish a first-question draft before seeing
         toolCallId: "first-draft",
         outcome: "blocked_before_reveal",
       }),
+    }),
+  );
+  expect(frames).toContainEqual(
+    expect.objectContaining({
+      event: "answer_blocked",
+      data: expect.objectContaining({ actions: ["continue"] }),
     }),
   );
   expect(JSON.stringify(frames) + (await (await f.get("/view")).text())).not.toContain(sentinel);

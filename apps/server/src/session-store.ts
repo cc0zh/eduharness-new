@@ -16,6 +16,7 @@ import { transaction } from "./database.js";
 export type Arm = LessonArm;
 export type Terminal = "run_end" | "run_aborted" | "run_error" | "awaiting_input";
 export type PendingQuestion = { toolCallId: string; toolName: "ask_check" | "pose_problem" };
+export type LearnerAction = "retry" | "request_hint" | "reveal" | "continue";
 type StoredCommitment = {
   toolCallId: string;
   runId: string;
@@ -32,7 +33,7 @@ export type RunEvent =
       type: "awaiting_input";
       hintLevel?: HintLevel;
       canReveal?: boolean;
-      instruction?: string;
+      actions: readonly LearnerAction[];
     } & PendingQuestion)
   | {
       type: "hint_advanced";
@@ -42,6 +43,13 @@ export type RunEvent =
     }
   | { type: "answer_revealed"; toolCallId: string; revealedAt: number }
   | { type: "answer_failed"; toolCallId: string; consecutive: number }
+  | {
+      type: "answer_blocked";
+      toolCallId?: string;
+      messageSeq: number;
+      hintLevel: HintLevel;
+      actions: readonly LearnerAction[];
+    }
   | {
       type: "answer_check";
       toolCallId: string;
@@ -197,7 +205,7 @@ export class SessionStore {
               ? {
                   hintLevel: event.hintLevel,
                   canReveal: event.canReveal,
-                  instruction: event.instruction,
+                  actions: event.actions,
                 }
               : {}),
           }
@@ -360,7 +368,11 @@ export class SessionStore {
             payload: publicMessage(messageId, message, failed),
           };
         }
-        const { type, ...data } = JSON.parse(String(payload)) as RunEvent;
+        const {
+          type,
+          instruction: _oldInstruction,
+          ...data
+        } = JSON.parse(String(payload)) as RunEvent & { instruction?: string };
         return { seq: Number(seq), runId, type, payload: data };
       });
   }
