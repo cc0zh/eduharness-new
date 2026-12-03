@@ -1,7 +1,7 @@
-import type { EvalTranscriptMessage, LessonArm } from "../../packages/core/src/index.js";
+import type { EvalTranscriptMessage } from "../../packages/core/src/index.js";
 import { preregistration } from "../preregistration.js";
 import { cleanTransferPass, type Endpoint } from "../scripts/statistics.js";
-import { citationId } from "../trial.js";
+import { citationId, type LessonArm } from "../trial.js";
 import { activeItems } from "./active-rubric.js";
 import { validateJudgements, validateTransfer } from "./anchors.js";
 import {

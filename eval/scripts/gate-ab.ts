@@ -17,8 +17,8 @@ import {
 } from "../graders/anchors.js";
 import { selectBlindCases } from "../graders/blind.js";
 import { preregistration } from "../preregistration.js";
-import type { TrialResult } from "../provider.js";
-import { ARMS, decodePublicLesson, LIMITATION, TRIAL } from "../trial.js";
+import type { TrialResult as EngineeringResult } from "../provider.js";
+import { ARMS, decodePublicLesson, TRIAL } from "../trial.js";
 import { requireTrialDirectory } from "../trial-directory.js";
 import { cleanTransferPass, decidePrimary, type PairedRow, pairedBootstrap } from "./statistics.js";
 
@@ -33,6 +33,11 @@ const coreItems = activeItems
   .map(({ itemId }) => itemId);
 const rItems = itemsForDimension("representation_pivot").map(({ itemId }) => itemId);
 type Arm = (typeof ARMS)[number];
+// Historical reader only. Current trial results have no decision endpoint.
+export type TrialResult = EngineeringResult & {
+  cleanTransferPass: ReturnType<typeof cleanTransferPass>;
+};
+const LIMITATION = "两主题、计划六节课，不能证明任何实验结论；数字仅用于验证管线和观察尺子质量。";
 type CaseRow = Record<Arm, TrialResult | undefined> & { caseId: string; persona: string };
 
 const percent = (n: number) => `${(100 * n).toFixed(1)}%`;
@@ -62,6 +67,8 @@ function readReport(
     );
   }
   const lesson = decodePublicLesson(result.lesson);
+  if (lesson.stop === "completed" || lesson.stop === "control_complete")
+    throw new Error("Historical gate cannot report current engineering trial results.");
   const preserveUnavailable = (raw: Judgement | undefined, checked: Judgement) =>
     raw?.status === "unjudgeable" &&
     [

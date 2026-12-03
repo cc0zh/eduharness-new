@@ -41,8 +41,8 @@ export async function abortExperiment(
     model: runtime.model,
     streamFn: runtime.streamFn,
     abortExperiment: true,
-    teacher: (arm) => ({
-      ...runtime.teacher(arm),
+    teacher: () => ({
+      ...runtime.teacher(),
       systemPrefix:
         "Follow the user's text formatting request. Reply directly in plain text, without using tools.",
       dynamicTail: () => "",

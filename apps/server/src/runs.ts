@@ -476,13 +476,12 @@ export class Runs {
     try {
       // At level 3 the runtime supplies a reveal action, not a model turn.
       if (!run.abortRequested && !(run.hintOnly && originalHint?.level === 3)) {
-        const teacher = runtime.teacher(session.arm);
-        if (teacher.arm !== session.arm) throw new Error("Teacher configuration arm mismatch");
+        const teacher = runtime.teacher();
         // A tool-capable reply can draft its first lock after emitting text.
         // Never expose those deltas before the draft has been checked too.
-        run.bufferDrafts =
-          teacher.committedKeyEnabled &&
-          teacher.tools.some(({ name }) => name === "ask_check" || name === "pose_problem");
+        run.bufferDrafts = teacher.tools.some(
+          ({ name }) => name === "ask_check" || name === "pose_problem",
+        );
         const answered = session.lesson.suspended;
         const correct =
           run.hintOnly || answered?.answer === undefined
@@ -626,19 +625,18 @@ export class Runs {
         const pending = question;
         const durableLesson = suspendedLesson;
         const key = durableLesson?.suspended?.committedKey;
-        if (!durableLesson) throw new Error("Missing suspended lesson state");
+        if (!durableLesson || !key) throw new Error("Missing suspended lesson commitment");
         session.lesson = durableLesson;
         session.pendingToolCallId = pending.toolCallId;
         run.writes.push(() => {
-          if (key)
-            this.store.insertCommitment(
-              sessionId,
-              pending.toolCallId,
-              run.id,
-              seq,
-              key,
-              durableLesson.suspended?.answerPoints,
-            );
+          this.store.insertCommitment(
+            sessionId,
+            pending.toolCallId,
+            run.id,
+            seq,
+            key,
+            durableLesson.suspended?.answerPoints,
+          );
           this.store.insertEvent(sessionId, run.id, seq, {
             type: "awaiting_input",
             ...pending,

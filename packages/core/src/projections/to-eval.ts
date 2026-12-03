@@ -1,6 +1,5 @@
 import { failedToolCalls, visibleToolText } from "../tools.js";
-import type { LessonArm, NativeMessage, PersistedMessage } from "../types.js";
-import { handoffSuffix } from "./handoff-sample.js";
+import type { NativeMessage, PersistedMessage } from "../types.js";
 
 export interface EvalTranscriptMessage {
   readonly id: string;
@@ -34,7 +33,6 @@ function userText(message: Extract<NativeMessage, { role: "user" }>): string {
 
 export function projectEvalTranscript(
   records: readonly PersistedMessage[],
-  sampleArm: LessonArm = "S",
 ): EvalTranscriptMessage[] {
   const failed = failedToolCalls(records);
   const turns: { role: "teacher" | "learner"; text: string }[] = [];
@@ -56,13 +54,7 @@ export function projectEvalTranscript(
             : visibleToolText(block, failed);
         if (value) parts.push(value);
       }
-      const text = parts.filter(Boolean).join("\n");
-      const suffix = handoffSuffix(sampleArm, message);
-      if (text) append("teacher", text + suffix);
-      else if (suffix) {
-        const previous = turns.at(-1);
-        if (previous?.role === "teacher") previous.text += suffix;
-      }
+      append("teacher", parts.filter(Boolean).join("\n"));
     } else if (message.role === "user") append("learner", userText(message));
   }
 

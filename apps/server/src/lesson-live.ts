@@ -31,7 +31,7 @@ import {
 } from "./live-evidence.js";
 import { type Admission, diagnostic, sse, startLoopback } from "./live-http.js";
 import type { Turn } from "./runs.js";
-import { type Arm, isTerminal, type PendingQuestion, SessionStore } from "./session-store.js";
+import { isTerminal, type PendingQuestion, SessionStore } from "./session-store.js";
 
 const MAX_ROUNDS = 14;
 const STUDENT_MAX_TOKENS = 1536;
@@ -47,27 +47,19 @@ function contains(value: unknown, secret: string): boolean {
 }
 
 function parseArgs(args: readonly string[]) {
-  let arm: Arm = "S";
-  let lessonOnly = false;
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--lesson-only") lessonOnly = true;
-    else if (args[i] === "--arm") {
-      const value = args[++i];
-      if (value !== "S" && value !== "B" && value !== "C") throw new Error("Invalid arm.");
-      arm = value;
-    } else throw new Error("Unknown option.");
-  }
-  return { arm, lessonOnly };
+  if (args.length === 0) return false;
+  if (args.length === 1 && args[0] === "--lesson-only") return true;
+  throw new Error("Usage: pnpm lesson:live [--lesson-only]");
 }
 
 async function main() {
-  const { arm, lessonOnly } = parseArgs(process.argv.slice(2));
+  const lessonOnly = parseArgs(process.argv.slice(2));
   const apiKey = loadDeepSeekKey();
   if (!apiKey) throw new Error("Set DEEPSEEK_API_KEY in .env before running the live lesson.");
   const provider = deepSeek();
   const { model, models } = provider;
   const budget = new LiveBudget(model, Number(process.env.EDUHARNESS_PRIOR_LIVE_USD ?? 0));
-  const timestamp = `${new Date().toISOString().replace(/[:.]/g, "-")}-${arm}`;
+  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
   const output = resolve("eval/out/live", timestamp);
   const dbPath = resolve("eval/out/live-db", `${timestamp}.sqlite`);
   mkdirSync(output, { recursive: true });
@@ -277,7 +269,7 @@ async function main() {
   }
 
   try {
-    sessionId = await server.create(arm);
+    sessionId = await server.create();
     let admission = await admit({ kind: "message", text: OPENING });
     while (rounds.length < MAX_ROUNDS) {
       const { round, pending } = await consume(admission);
@@ -331,7 +323,6 @@ async function main() {
       if (rounds.length >= MAX_ROUNDS) break;
       const session = store.session(sessionId);
       if (!session) throw new Error("Lesson session disappeared.");
-      // The model student reads the undecorated learner-safe view, never the C sample.
       const turn = await student(projectView(session, store.messages(sessionId)), pending);
       admission = await admit(turn);
       if (pending && admission.status === 202) {
@@ -346,8 +337,6 @@ async function main() {
           check.committedKeyBytesUnchanged =
             !!answerSaved && !!before && !!after && Buffer.from(before).equals(after.bytes);
         transferAnswered = pending.toolName === "pose_problem" && view.phase === "practice";
-      } else if (arm !== "S" && admission.status === 202 && round.transferPosted) {
-        transferAnswered = true;
       }
     }
   } catch (error) {
@@ -413,7 +402,6 @@ async function main() {
         "trace.txt": (trace.stdout ?? "") + (trace.stderr ?? ""),
         "l1.json": json({
           sessionId,
-          arm,
           model: model.id,
           stop,
           transferAnswered,
@@ -445,7 +433,7 @@ async function main() {
       }
       for (const [file, text] of Object.entries(artifacts)) writeFileSync(join(output, file), text);
       console.log(
-        `Live lesson ${arm} ${sessionId}: ${stop}, ${rounds.length} rounds. Artifacts: ${output}`,
+        `Live lesson ${sessionId}: ${stop}, ${rounds.length} rounds. Artifacts: ${output}`,
       );
       if (trace.status !== 0) throw new Error("Trace failed; see trace.txt.");
     }

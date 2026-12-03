@@ -68,17 +68,18 @@ describe("phase policy", () => {
     expect(transitionPhase({ ...state, phase: "teach" }, "plan").issues).not.toEqual([]);
   });
 
-  it("uses taught core nodes only in the non-suspending arms", () => {
-    const teach = { ...state, phase: "teach" as const, taughtNodes: ["coreA"] };
-    expect(transitionPhase(teach, "practice", "taught-node").issues).toEqual([]);
-    expect(transitionPhase(teach, "practice").issues).not.toEqual([]);
-    expect(
-      transitionPhase(
-        { ...teach, taughtNodes: ["unknown"], completedChecks: ["coreA"] },
-        "practice",
-        "taught-node",
-      ).issues,
-    ).not.toEqual([]);
+  it("cannot enter practice on a non-core or still-suspended check", () => {
+    const teach = { ...state, phase: "teach" as const };
+    const nonCore = { ...teach, completedChecks: ["not-in-plan"] };
+    expect(transitionPhase(nonCore, "practice").state).toBe(nonCore);
+    const pending = {
+      ...teach,
+      completedChecks: ["coreA"],
+      suspended: { kind: "ask_check" as const, prompt: "Still open?", committedKey: "yes" },
+    };
+    const blocked = transitionPhase(pending, "practice");
+    expect(blocked.issues).not.toEqual([]);
+    expect(blocked.state).toBe(pending);
   });
 
   it("identifies the suspended and current calls by call id, and rejects unknown calls", () => {

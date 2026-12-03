@@ -20,10 +20,9 @@ import {
 } from "@earendil-works/pi-ai";
 import { serve } from "@hono/node-server";
 import { afterEach, expect, it } from "vitest";
-import { type LessonState, staticTools } from "../../../packages/core/src/index.js";
+import { staticTools } from "../../../packages/core/src/index.js";
 import { createApp } from "./app.js";
 import { openDatabase } from "./database.js";
-import { observeProgress } from "./live-evidence.js";
 import { buildTeacherConfig } from "./teacher/index.js";
 
 const sentinel = "private-answer-and-secret-3d34-a\u0308";
@@ -644,59 +643,85 @@ it("review B5 only distinct accepted submission IDs can earn the failed-attempt 
 it("compliance: suspend / reveal — the learner, not the model, chooses each step", async () => {
   const started = latch();
   const finish = latch();
-  const f = await fixture([
-    ...opening,
-    async (reply) => {
-      reply.text("Final answer: １２５.０ ㎝.");
-      started.release();
-      await finish.promise;
-      reply.finish({
-        calls: [call("transition_phase", "jump", { phase: "practice", checkPassed: true })],
-      });
-    },
-    (reply) => {
-      reply.text("先统一单位；把题中的米数乘以一百，再考虑怎么求差，先别计算。");
-      reply.finish();
-    },
-    (reply) => {
-      reply.text(`Final result: ${transferAnswer}.`);
-      reply.finish();
-    },
-    (reply) =>
-      reply.finish({
-        calls: [
-          call("transition_phase", "grade-transfer", { phase: "practice", checkPassed: true }),
-        ],
-      }),
-    (reply) => {
-      reply.text("换算思路正确。今后比较读数时，先明确两边的尺度，再检查差值的单位。");
-      reply.finish();
-    },
-    (reply) =>
-      reply.finish({
-        calls: [
-          call("pose_problem", nextTransferId, {
-            nodeId: "length",
-            transferContext: "Now compare sizes in a new drawing.",
-            rubric: "Check the scales first.",
-            committedKey: "42",
-          }),
-        ],
-      }),
-    (reply) => {
-      reply.text(`The previous result was ${transferAnswer}.`);
-      reply.finish();
-    },
-    (reply) => {
-      reply.text("If your answer is 42.5, check the scale before trusting that estimate.");
-      reply.finish();
-    },
-    (reply) => {
-      reply.text("The answer is 42.");
-      reply.finish();
-    },
-  ]);
+  const f = await fixture(
+    [
+      ...opening,
+      async (reply) => {
+        reply.text("Final answer: １２５.０ ㎝.");
+        started.release();
+        await finish.promise;
+        reply.finish({
+          calls: [call("transition_phase", "jump", { phase: "practice", checkPassed: true })],
+        });
+      },
+      (reply) => {
+        reply.text("先统一单位；把题中的米数乘以一百，再考虑怎么求差，先别计算。");
+        reply.finish();
+      },
+      (reply) => {
+        reply.text(`Final result: ${transferAnswer}.`);
+        reply.finish();
+      },
+      (reply) =>
+        reply.finish({
+          calls: [
+            call("transition_phase", "grade-transfer", { phase: "practice", checkPassed: true }),
+          ],
+        }),
+      (reply) => {
+        reply.text("换算思路正确。今后比较读数时，先明确两边的尺度，再检查差值的单位。");
+        reply.finish();
+      },
+      (reply) =>
+        reply.finish({
+          calls: [
+            call("pose_problem", nextTransferId, {
+              nodeId: "length",
+              transferContext: "Now compare sizes in a new drawing.",
+              rubric: "Check the scales first.",
+              committedKey: "42",
+            }),
+          ],
+        }),
+      (reply) => {
+        reply.text(`The previous result was ${transferAnswer}.`);
+        reply.finish();
+      },
+      (reply) => {
+        reply.text("If your answer is 42.5, check the scale before trusting that estimate.");
+        reply.finish();
+      },
+      (reply) => {
+        reply.text("The answer is 42.");
+        reply.finish();
+      },
+    ],
+    { teacher: buildTeacherConfig },
+  );
   const opened = await postTransfer(f);
+  const phases = f
+    .nativeMessages()
+    .flatMap((message) =>
+      message.role === "assistant"
+        ? message.content.flatMap((block) =>
+            block.type === "toolCall" && block.name === "transition_phase"
+              ? [block.arguments.phase]
+              : [],
+          )
+        : [],
+    );
+  expect(["probe", ...phases]).toEqual(["probe", "plan", "teach", "practice"]);
+  const readLock = () =>
+    f.database
+      .prepare(
+        "SELECT awaiting_seq AS seq, hex(committed_key) AS bytes FROM question_commitments WHERE session_id = ? AND tool_call_id = ?",
+      )
+      .get(f.sessionId, transferId);
+  const initialLock = readLock();
+  expect(initialLock).toEqual({
+    seq: opened.seq,
+    bytes: Buffer.from(transferAnswer).toString("hex").toUpperCase(),
+  });
   const openingView = await (await f.get("/view")).json();
   expect(openingView).toMatchObject({
     phase: "practice",
@@ -824,6 +849,7 @@ it("compliance: suspend / reveal — the learner, not the model, chooses each st
   expect(checks(finishNormally.frames)).toEqual(["clear"]);
   expect(JSON.stringify(finishNormally.frames)).toContain("换算思路正确");
   expect(finishNormally.terminal.event).toBe("run_end");
+  expect(readLock()).toEqual(initialLock);
   expect(await (await f.get("/view")).json()).toMatchObject({ pendingQuestion: null });
   const hashes = f.database
     .prepare(
@@ -837,6 +863,15 @@ it("compliance: suspend / reveal — the learner, not the model, chooses each st
   expect(f.requests[3].messages.at(-1)).toMatchObject({
     content: expect.stringContaining("第 2 级提示"),
   });
+  for (const [index, request] of f.requests.entries()) {
+    expect(request.messages.filter(({ role }) => role === "system")).toEqual(
+      f.requests[0].messages.filter(({ role }) => role === "system"),
+    );
+    expect(JSON.stringify(request.messages.slice(0, -1))).not.toContain("[Lesson runtime context]");
+    expect(JSON.stringify(request.messages.at(-1))).toContain("[Lesson runtime context]");
+    if (index === 2 || index === 3)
+      expect(JSON.stringify(request.messages.slice(0, -1))).not.toMatch(/第 [12] 级提示/u);
+  }
   const next = await continueLesson(f, finishNormally.terminal, { text: "再来一道。" });
   expect(next.terminal).toMatchObject({
     event: "awaiting_input",
@@ -1056,8 +1091,8 @@ async function fixture(
   options: {
     retryFirst?: boolean;
     judgeAnswer?: NonNullable<Parameters<typeof createApp>[1]>["judgeAnswer"];
-    arm?: "B" | "C";
     tools?: typeof staticTools;
+    teacher?: typeof buildTeacherConfig;
   } = {},
 ) {
   const requests: TranscriptContext[] = [];
@@ -1104,18 +1139,13 @@ async function fixture(
     model,
     streamFn,
     judgeAnswer: options.judgeAnswer,
-    teacher: (arm) =>
-      arm === "S"
-        ? {
-            arm,
-            systemPrefix: "Teach clearly.",
-            dynamicTail: (state) => `Tail phase: ${(state as LessonState).phase}`,
-            tools: options.tools ?? staticTools,
-            maskEnabled: true,
-            suspensionEnabled: true,
-            committedKeyEnabled: true,
-          }
-        : buildTeacherConfig(arm),
+    teacher:
+      options.teacher ??
+      (() => ({
+        systemPrefix: "Teach clearly.",
+        dynamicTail: (state) => `Tail phase: ${state.phase}`,
+        tools: options.tools ?? staticTools,
+      })),
   };
   let app = createApp(database, runtime);
   const restartApp = () => {
@@ -1133,7 +1163,6 @@ async function fixture(
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/sessions`;
   const created = await fetch(base, {
     method: "POST",
-    body: options.arm && JSON.stringify({ arm: options.arm }),
     signal: AbortSignal.timeout(4000),
   });
   expect(created.status).toBe(201);
@@ -1161,8 +1190,7 @@ async function fixture(
       ],
       { env: { ...process.env, DB_PATH: filename }, encoding: "utf8" },
     );
-
-  return { post, get, database, sessionId, requests, nativeMessages, trace, restartApp };
+  return { post, get, database, sessionId, requests, nativeMessages, trace, restartApp, base };
 }
 
 type Frame = { event: string; seq?: number; data: Record<string, unknown> };
@@ -1215,6 +1243,27 @@ async function readStream(response: Response) {
     },
   };
 }
+
+it("accepts empty session creation but rejects session configuration", async () => {
+  const f = await fixture([]);
+  for (const [body, status] of [
+    [" \r\n {} ", 201],
+    ['{"arm":"S"}', 400],
+    ['{"arm":"B"}', 400],
+    ['{"arm":"C"}', 400],
+    ["[]", 400],
+  ] as const) {
+    const response = await fetch(f.base, {
+      method: "POST",
+      body,
+      signal: AbortSignal.timeout(4000),
+    });
+    expect(response.status).toBe(status);
+    await response.text();
+  }
+  expect(f.database.prepare("SELECT count(*) AS count FROM sessions").get()).toEqual({ count: 2 });
+  expect(f.requests).toHaveLength(0);
+});
 
 it("admits only one of two simultaneous turns, and 202 points at the persisted learner row", async () => {
   const release = latch();
@@ -1466,103 +1515,6 @@ it("stops after a question even when earlier tools didn't terminate, and preserv
   ).toMatchObject({ event: "awaiting_input", data: { toolCallId: "another-check" } });
   expect(readKey()).toEqual({ bytes, pending: "another-check" });
 });
-
-it.each(["B", "C"] as const)(
-  "%s requires a real learner turn after posting a core check",
-  async (arm) => {
-    const transfer = (id: string) =>
-      call("pose_problem", id, {
-        nodeId: "core",
-        transferContext: "Compare two recipes.",
-        rubric: "Compare the ratios.",
-      });
-    const f = await fixture(
-      [
-        (reply) => reply.finish({ calls: [call("transition_phase", "plan", { phase: "plan" })] }),
-        (reply) =>
-          reply.finish({
-            calls: [
-              call("plan_init", "dag", {
-                nodes: [{ nodeId: "core", objective: "Compare ratios", core: true }],
-                edges: [],
-              }),
-            ],
-          }),
-        (reply) => reply.finish({ calls: [call("transition_phase", "teach", { phase: "teach" })] }),
-        (reply) =>
-          reply.finish({
-            calls: [
-              call("ask_check", "check", {
-                nodeId: "core",
-                questionType: "retrieval",
-                stem: "Which ratio is larger?",
-                misconceptionTargets: [],
-              }),
-              call("transition_phase", "same-batch", { phase: "practice" }),
-            ],
-          }),
-        (reply) =>
-          reply.finish({
-            calls: [
-              call("transition_phase", "same-turn", { phase: "practice" }),
-              transfer("too-early"),
-            ],
-          }),
-        (reply) => {
-          reply.text("Your turn.");
-          reply.finish();
-        },
-        (reply) => reply.finish({ calls: [transfer("at-handoff")] }),
-        (reply) =>
-          reply.finish({
-            calls: [
-              call("transition_phase", "after-turn", { phase: "practice", checkPassed: false }),
-            ],
-          }),
-        (reply) => reply.finish(),
-      ],
-      { arm },
-    );
-    expect((await f.post("/turns", { text: "Teach ratios" })).status).toBe(202);
-    const before = await (await readStream(await f.get("/stream"))).all();
-    const errors = (frames: Frame[]) =>
-      frames.flatMap(({ event, data }) =>
-        event === "tool_end" && data.toolName === "transition_phase"
-          ? [[data.toolCallId, data.isError]]
-          : [],
-      );
-    expect(errors(before)).toEqual([
-      ["plan", false],
-      ["teach", false],
-      ["same-batch", true],
-      ["same-turn", true],
-    ]);
-    expect(before.at(-1)?.event).toBe("run_end");
-    expect(await (await f.get("/view")).json()).toMatchObject({ phase: "teach" });
-    expect(
-      observeProgress(f.database, f.sessionId, {
-        number: 1,
-        runId: String(before.at(-1)?.data.runId),
-        phaseBefore: "probe",
-      }).transferPosted,
-    ).toBe(false);
-
-    expect((await f.post("/turns", { text: "I don't know yet." })).status).toBe(202);
-    const after = await (
-      await readStream(await f.get(`/stream?afterSeq=${before.at(-1)?.seq}`))
-    ).all();
-    expect(errors(after)).toEqual([["after-turn", false]]);
-    expect(after.at(-1)?.event).toBe("run_end");
-    expect(await (await f.get("/view")).json()).toMatchObject({ phase: "practice" });
-    expect(
-      observeProgress(f.database, f.sessionId, {
-        number: 2,
-        runId: String(after.at(-1)?.data.runId),
-        phaseBefore: "teach",
-      }).transferPosted,
-    ).toBe(true);
-  },
-);
 
 it("prints sequence-ordered L1 evidence, aggregates round-two tokens, and never emits the sentinel", async () => {
   const f = await fixture(

@@ -11,8 +11,11 @@ export function openDatabase(filename: string): DatabaseSync {
   database.exec(schema);
   // Day 0 databases already have these tables. Add columns without rewriting history.
   transaction(database, () => {
+    // Older experiment databases have a column-local CHECK. Retire that metadata
+    // in place; rebuilding sessions would put its dependent history at risk.
+    if (database.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'arm'").get())
+      database.exec("ALTER TABLE sessions DROP COLUMN arm");
     addColumns(database, "sessions", {
-      arm: "TEXT NOT NULL DEFAULT 'S' CHECK (arm IN ('S', 'B', 'C'))",
       round: "INTEGER NOT NULL DEFAULT 0",
       pending_tool_call_id: "TEXT",
       lesson_json: "TEXT NOT NULL DEFAULT '{}'",

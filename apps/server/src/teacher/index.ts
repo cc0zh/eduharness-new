@@ -1,32 +1,8 @@
 import { staticTools } from "../../../../packages/core/src/tools.js";
-import type { TeacherConfig, ToolDefinition } from "../agent-runtime.js";
+import type { TeacherConfig } from "../agent-runtime.js";
 import { TEACHER_CONSTITUTION_V0 } from "./constitution.js";
 
 export type { TeacherConfig } from "../agent-runtime.js";
-
-function withoutSuspension(tool: ToolDefinition): ToolDefinition {
-  if (tool.name !== "ask_check" && tool.name !== "pose_problem") return tool;
-
-  const schema = tool.parameters as {
-    properties: Readonly<Record<string, object>>;
-    required: readonly string[];
-  };
-  const { executionMode: _executionMode, ...definition } = tool;
-  const { committedKey: _, answerPoints: _points, ...properties } = schema.properties;
-  return {
-    ...definition,
-    description: tool.name === "pose_problem" ? "Pose a transfer problem." : tool.description,
-    parameters: Object.freeze({
-      ...schema,
-      properties: Object.freeze(properties),
-      required: Object.freeze(schema.required.filter((field) => field !== "committedKey")),
-    }),
-  };
-}
-
-const ablatedTools = Object.freeze(
-  staticTools.map((tool) => Object.freeze(withoutSuspension(tool))),
-);
 
 const phases = ["probe", "plan", "teach", "practice"];
 
@@ -70,15 +46,10 @@ function dynamicTail(state: unknown): string {
   return `\n\n${lines.join("\n")}`;
 }
 
-export function buildTeacherConfig(arm: TeacherConfig["arm"]): TeacherConfig {
-  const full = arm === "S";
+export function buildTeacherConfig(): TeacherConfig {
   return {
-    arm,
     systemPrefix: TEACHER_CONSTITUTION_V0,
     dynamicTail,
-    tools: full ? staticTools : ablatedTools,
-    maskEnabled: full,
-    suspensionEnabled: full,
-    committedKeyEnabled: full,
+    tools: staticTools,
   };
 }
