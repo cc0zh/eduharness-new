@@ -27,7 +27,20 @@ type XrayRecord = Pick<PersistedMessage, "sessionId" | "messageId" | "seq"> & {
   );
 };
 
-export interface ViewProjection {
+export interface QuestionProjection {
+  readonly pendingQuestion: {
+    toolCallId: string;
+    toolName: "ask_check" | "pose_problem";
+    prompt: string;
+  } | null;
+  readonly hintLevel: HintLevel;
+  readonly canReveal: boolean;
+  readonly revealedAt: number | null;
+  readonly lockedSeq: number | null;
+  readonly retryQueue: readonly { toolCallId: string; revealedAt: number; status: "surrendered" }[];
+}
+
+export interface ViewProjection extends QuestionProjection {
   readonly dialogue: readonly { role: "assistant" | "user"; text: string }[];
   readonly xray: readonly XrayRecord[];
   readonly phase: LessonPhase;
@@ -141,6 +154,7 @@ export function projectView(
   session: SessionRecord,
   records: readonly PersistedMessage[],
   sampleArm: LessonArm = "S",
+  question?: QuestionProjection,
 ): ViewProjection {
   const unique = uniqueRecords(records, session.sessionId);
   const failed = failedToolCalls(unique);
@@ -180,5 +194,18 @@ export function projectView(
     if (previous?.role === item.role) previous.text += `\n${item.text}`;
     else strict.push(item);
   }
-  return { dialogue: strict, xray, phase: session.phase };
+  return {
+    dialogue: strict,
+    xray,
+    phase: session.phase,
+    pendingQuestion: null,
+    hintLevel: 0,
+    canReveal: false,
+    revealedAt: null,
+    lockedSeq: null,
+    retryQueue: [],
+    ...question,
+  };
 }
+
+import type { HintLevel } from "../hint-state.js";

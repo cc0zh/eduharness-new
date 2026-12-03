@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS question_commitments (
   run_id TEXT NOT NULL,
   awaiting_seq INTEGER NOT NULL,
   committed_key BLOB NOT NULL CHECK (length(committed_key) > 0),
+  answer_points_json TEXT NOT NULL DEFAULT '[]',
   PRIMARY KEY (session_id, tool_call_id)
 ) STRICT;
 

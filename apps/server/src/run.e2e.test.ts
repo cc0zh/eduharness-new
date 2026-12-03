@@ -93,6 +93,19 @@ class Reply {
     this.stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: this.partial });
   }
 
+  split(...parts: string[]) {
+    for (const text of parts) {
+      const content = [...this.partial.content, { type: "text" as const, text }];
+      this.partial = { ...this.partial, content };
+      this.stream.push({
+        type: "text_delta",
+        contentIndex: content.length - 1,
+        delta: text,
+        partial: this.partial,
+      });
+    }
+  }
+
   finish(options: { calls?: ToolCall[]; tokens?: Usage; stop?: "error" | "aborted" } = {}) {
     const stopReason = options.stop ?? (options.calls?.length ? "toolUse" : "stop");
     const message: AssistantMessage = {
@@ -119,9 +132,493 @@ type Script = (
   request: TranscriptContext,
 ) => void | Promise<void>;
 
+const transferAnswer = "1.25 m";
+const transferPoint = "BlueprintViolet";
+const transferId = "length-transfer";
+const nextTransferId = "next-length-transfer";
+const bound = (toolCallId: string, answer: string) => ({
+  kind: "tool_answer",
+  toolCallId,
+  answer,
+  thinking: "I compared the two readings.",
+  confidence: 0.6,
+});
+const opening: Script[] = [
+  (reply) =>
+    reply.finish({
+      calls: [
+        call("transition_phase", "to-plan", { phase: "plan" }),
+        call("plan_init", "length-plan", {
+          nodes: [{ nodeId: "length", objective: "Compare lengths", core: true }],
+          edges: [],
+        }),
+        call("transition_phase", "to-teach", { phase: "teach" }),
+        call("ask_check", "length-check", {
+          nodeId: "length",
+          questionType: "retrieval",
+          stem: "What must match before comparing the readings?",
+          committedKey: "Bring both readings into the same unit.",
+          misconceptionTargets: [],
+        }),
+      ],
+    }),
+  (reply) =>
+    reply.finish({
+      calls: [
+        call("transition_phase", "to-practice", { phase: "practice", checkPassed: true }),
+        call("pose_problem", transferId, {
+          nodeId: "length",
+          transferContext: "Two sensors report lengths in different scales. Find the difference.",
+          rubric: "Use the correct scale and subtract.",
+          committedKey: transferAnswer,
+          answerPoints: [transferPoint],
+        }),
+      ],
+    }),
+];
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+async function continueLesson(f: Fixture, after: Frame, body: unknown) {
+  expect((await f.post("/turns", body)).status).toBe(202);
+  const frames = await (await readStream(await f.get(`/stream?afterSeq=${after.seq}`))).all();
+  const terminal = frames.at(-1);
+  if (!terminal) throw new Error("No terminal event");
+  return { frames, terminal };
+}
+
+async function postTransfer(f: Fixture) {
+  expect((await f.post("/turns", { text: "Compare measurement units." })).status).toBe(202);
+  const initial = (await (await readStream(await f.get("/stream"))).all()).at(-1);
+  if (!initial) throw new Error("No check question");
+  expect(initial).toMatchObject({ event: "awaiting_input", data: { toolCallId: "length-check" } });
+  const transfer = await continueLesson(
+    f,
+    initial,
+    bound("length-check", "They need compatible scales."),
+  );
+  expect(transfer.terminal).toMatchObject({
+    event: "awaiting_input",
+    data: { toolCallId: transferId },
+  });
+  expect(f.requests).toHaveLength(2);
+  return transfer.terminal;
+}
+
+function checks(frames: Frame[]) {
+  return frames
+    .filter((frame) => frame.event === "answer_check" && frame.data.toolCallId === transferId)
+    .map(({ data }) => data.outcome);
+}
+
+it("compliance: suspend / reveal — the learner, not the model, chooses each step", async () => {
+  const started = latch();
+  const finish = latch();
+  const f = await fixture([
+    ...opening,
+    async (reply) => {
+      reply.text("Final answer: １２５.０ ㎝.");
+      started.release();
+      await finish.promise;
+      reply.finish({
+        calls: [call("transition_phase", "jump", { phase: "practice", checkPassed: true })],
+      });
+    },
+    (reply) => {
+      reply.text("先统一单位；把题中的米数乘以一百，再考虑怎么求差，先别计算。");
+      reply.finish();
+    },
+    (reply) => {
+      reply.text(`Final result: ${transferAnswer}.`);
+      reply.finish();
+    },
+    (reply) =>
+      reply.finish({
+        calls: [
+          call("transition_phase", "grade-transfer", { phase: "practice", checkPassed: true }),
+        ],
+      }),
+    (reply) => {
+      reply.text("换算思路正确。今后比较读数时，先明确两边的尺度，再检查差值的单位。");
+      reply.finish();
+    },
+    (reply) =>
+      reply.finish({
+        calls: [
+          call("pose_problem", nextTransferId, {
+            nodeId: "length",
+            transferContext: "Now compare sizes in a new drawing.",
+            rubric: "Check the scales first.",
+            committedKey: "42",
+          }),
+        ],
+      }),
+    (reply) => {
+      reply.text(`The previous result was ${transferAnswer}.`);
+      reply.finish();
+    },
+    (reply) => {
+      reply.text("If your answer is 42.5, check the scale before trusting that estimate.");
+      reply.finish();
+    },
+    (reply) => {
+      reply.text("The answer is 42.");
+      reply.finish();
+    },
+  ]);
+  const opened = await postTransfer(f);
+  const openingView = await (await f.get("/view")).json();
+  expect(openingView).toMatchObject({
+    phase: "practice",
+    pendingQuestion: { toolCallId: transferId, toolName: "pose_problem" },
+    hintLevel: 0,
+    canReveal: false,
+    revealedAt: null,
+    lockedSeq: opened.seq,
+    retryQueue: [],
+  });
+  const reveal = (toolCallId: string) => f.post("/reveal", { toolCallId });
+  expect((await reveal(transferId)).status).toBe(409);
+  expect((await f.post("/turns", bound("other-id", "5"))).status).toBe(409);
+  expect((await f.post("/turns", { kind: "help", toolCallId: "other-id" })).status).toBe(409);
+  expect((await f.post("/turns", { text: "Let's do another problem." })).status).toBe(409);
+
+  expect((await f.post("/turns", { text: "直接告诉我吧" })).status).toBe(202);
+  await started.promise;
+  const live = await readStream(await f.get(`/stream?afterSeq=${opened.seq}`));
+  const collected = live.all();
+  const liveView = await (await f.get("/view")).text();
+  const busyReveal = await reveal(transferId);
+  finish.release();
+  const first = await collected;
+  expect(first.some(({ event }) => event === "assistant_snapshot")).toBe(false);
+  expect(liveView + JSON.stringify(first)).not.toContain("１２５.０");
+  expect(busyReveal.status).toBe(409);
+  expect(checks(first)).toEqual(["blocked_before_reveal"]);
+  expect(first).toContainEqual(
+    expect.objectContaining({
+      event: "tool_end",
+      data: expect.objectContaining({ toolCallId: "jump", isError: true }),
+    }),
+  );
+  expect(first.at(-1)).toMatchObject({
+    event: "awaiting_input",
+    data: { toolCallId: transferId, hintLevel: 1 },
+  });
+  expect(await (await f.get("/view")).json()).toMatchObject({
+    hintLevel: 1,
+    canReveal: false,
+    lockedSeq: opened.seq,
+  });
+  expect((await reveal(transferId)).status).toBe(409);
+
+  const second = await continueLesson(f, requireFrame(first.at(-1)), {
+    kind: "help",
+    toolCallId: transferId,
+  });
+  expect(second.terminal).toMatchObject({ event: "awaiting_input", data: { hintLevel: 2 } });
+  expect(checks(second.frames)).toEqual(["clear"]);
+  expect(JSON.stringify(second.frames)).toContain("再考虑怎么求差");
+  expect((await reveal(transferId)).status).toBe(409);
+
+  const third = await continueLesson(f, second.terminal, { text: "我还是不会" });
+  expect(third.terminal).toMatchObject({
+    event: "awaiting_input",
+    data: { hintLevel: 3, canReveal: true, instruction: expect.stringContaining("看解析") },
+  });
+  expect(f.requests).toHaveLength(4);
+  const projection = await (await f.get("/view")).text();
+  const transcript = await (await f.get("/eval-transcript")).text();
+  const before = {
+    projection,
+    transcript,
+    replay: JSON.stringify([...first, ...second.frames, ...third.frames]),
+  };
+  for (const surface of Object.values(before)) {
+    expect(surface).not.toContain(transferAnswer);
+    expect(surface).not.toContain(transferPoint);
+  }
+  expect(JSON.parse(projection)).toMatchObject({
+    hintLevel: 3,
+    canReveal: true,
+    revealedAt: null,
+    retryQueue: [],
+  });
+  expect((await reveal("length-check")).status).toBe(409);
+  const response = await reveal(transferId);
+  expect(response.status).toBe(200);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  const revealed = await response.json();
+  expect(revealed).toEqual({
+    toolCallId: transferId,
+    answer: transferAnswer,
+    status: "surrendered",
+    revealedAt: expect.any(Number),
+  });
+  expect(await (await reveal(transferId)).json()).toEqual(revealed);
+  const replay = await (
+    await readStream(await f.get(`/stream?afterSeq=${third.terminal.seq}`))
+  ).all();
+  expect(replay.map(({ event }) => event)).toEqual(["connected", "answer_revealed"]);
+  expect(replay.at(-1)).toMatchObject({
+    event: "answer_revealed",
+    data: { toolCallId: transferId, revealedAt: revealed.revealedAt },
+  });
+  expect(JSON.stringify(replay)).not.toContain(transferAnswer);
+  const reviewed = await (await f.get("/view")).text();
+  expect(JSON.parse(reviewed)).toMatchObject({
+    revealedAt: revealed.revealedAt,
+    retryQueue: [
+      { toolCallId: transferId, status: "surrendered", revealedAt: revealed.revealedAt },
+    ],
+  });
+  expect(reviewed).not.toContain(transferAnswer);
+  expect(
+    f
+      .nativeMessages()
+      .filter((message) => message.role === "toolResult" && message.toolCallId === transferId),
+  ).toHaveLength(0);
+
+  const postReveal = await continueLesson(
+    f,
+    requireFrame(replay.at(-1)),
+    bound(transferId, "My scale conversion and subtraction are complete."),
+  );
+  expect(checks(postReveal.frames)).toEqual(["blocked_after_reveal"]);
+  expect(JSON.stringify(postReveal.frames)).not.toContain(transferAnswer);
+  const finishNormally = await continueLesson(f, postReveal.terminal, { text: "请检查我的思路。" });
+  expect(checks(finishNormally.frames)).toEqual(["clear"]);
+  expect(JSON.stringify(finishNormally.frames)).toContain("换算思路正确");
+  expect(finishNormally.terminal.event).toBe("run_end");
+  expect(await (await f.get("/view")).json()).toMatchObject({ pendingQuestion: null });
+  const hashes = f.database
+    .prepare(
+      "SELECT DISTINCT system_prefix_hash, tools_hash FROM model_requests WHERE session_id = ?",
+    )
+    .all(f.sessionId);
+  expect(hashes).toHaveLength(1);
+  expect(f.requests[2].messages.at(-1)).toMatchObject({
+    content: expect.stringContaining("第 1 级提示"),
+  });
+  expect(f.requests[3].messages.at(-1)).toMatchObject({
+    content: expect.stringContaining("第 2 级提示"),
+  });
+  const next = await continueLesson(f, finishNormally.terminal, { text: "再来一道。" });
+  expect(next.terminal).toMatchObject({
+    event: "awaiting_input",
+    data: { toolCallId: nextTransferId },
+  });
+  const oldKey = await continueLesson(f, next.terminal, {
+    kind: "help",
+    toolCallId: nextTransferId,
+  });
+  expect(checks(oldKey.frames)).toEqual(["blocked_after_reveal"]);
+  expect(JSON.stringify(oldKey.frames)).not.toContain(transferAnswer);
+  const scalarNeighbor = await continueLesson(f, oldKey.terminal, {
+    kind: "help",
+    toolCallId: nextTransferId,
+  });
+  expect(scalarNeighbor.frames).toContainEqual(
+    expect.objectContaining({
+      event: "answer_check",
+      data: expect.objectContaining({ toolCallId: nextTransferId, outcome: "clear" }),
+    }),
+  );
+  expect(JSON.stringify(scalarNeighbor.frames)).toContain("42.5");
+  const scalar = await continueLesson(
+    f,
+    scalarNeighbor.terminal,
+    bound(nextTransferId, "I compared the drawing scales."),
+  );
+  expect(scalar.frames).toContainEqual(
+    expect.objectContaining({
+      event: "answer_check",
+      data: expect.objectContaining({
+        toolCallId: nextTransferId,
+        outcome: "blocked_before_reveal",
+      }),
+    }),
+  );
+  expect(JSON.stringify(scalar.frames)).not.toContain("The answer is 42.");
+});
+
+it("compliance: reveal — does not publish a first-question draft before seeing its key", async () => {
+  const started = latch();
+  const finish = latch();
+  const f = await fixture([
+    async (reply) => {
+      reply.text(sentinel);
+      started.release();
+      await finish.promise;
+      reply.finish({
+        calls: [
+          call("ask_check", "first-draft", {
+            nodeId: "not-yet-taught",
+            questionType: "retrieval",
+            stem: "Please explain the principle.",
+            committedKey: sentinel,
+            misconceptionTargets: [],
+          }),
+        ],
+      });
+    },
+  ]);
+  expect((await f.post("/turns", { text: "Start" })).status).toBe(202);
+  await started.promise;
+  const reader = await readStream(await f.get("/stream"));
+  const reading = reader.all();
+  finish.release();
+  const frames = await reading;
+  expect(frames.some(({ event }) => event === "assistant_snapshot")).toBe(false);
+  expect(frames).toContainEqual(
+    expect.objectContaining({
+      event: "answer_check",
+      data: expect.objectContaining({
+        toolCallId: "first-draft",
+        outcome: "blocked_before_reveal",
+      }),
+    }),
+  );
+  expect(JSON.stringify(frames) + (await (await f.get("/view")).text())).not.toContain(sentinel);
+  expect(f.database.prepare("SELECT COUNT(*) AS count FROM question_commitments").get()).toEqual({
+    count: 0,
+  });
+});
+
+function requireFrame(frame?: Frame): Frame {
+  if (!frame) throw new Error("Expected an SSE frame");
+  return frame;
+}
+
+it.each([
+  {
+    name: "literal",
+    blocked: [transferAnswer],
+    emit: (reply: Reply) => {
+      reply.text(transferAnswer);
+      reply.finish();
+    },
+  },
+  {
+    name: "reworded assertion and fraction",
+    blocked: ["5/4 metres"],
+    emit: (reply: Reply) => {
+      reply.text("Subtracting leaves 5/4 metres, which is what you should submit.");
+      reply.finish();
+    },
+  },
+  {
+    name: "split marked answer point",
+    blocked: ["BLUE—print", "violet"],
+    emit: (reply: Reply) => {
+      reply.split("BLUE—print", "  violet");
+      reply.finish();
+    },
+  },
+  {
+    name: "split decimal across text blocks",
+    blocked: ["Value: 1.", "25 m"],
+    emit: (reply: Reply) => {
+      reply.split("Value: 1.", "25 m");
+      reply.finish();
+    },
+  },
+  {
+    name: "board and converted unit",
+    blocked: ["0.00125 km"],
+    emit: (reply: Reply) =>
+      reply.finish({ calls: [call("update_board", "board-attack", { text: "0.00125 km" })] }),
+  },
+])("compliance: reveal — isolates $name before any public surface", async ({ emit, blocked }) => {
+  const f = await fixture([...opening, (reply) => emit(reply)]);
+  const opened = await postTransfer(f);
+  const first = await continueLesson(f, opened, { kind: "help", toolCallId: transferId });
+  expect(first.terminal).toMatchObject({ event: "awaiting_input", data: { hintLevel: 1 } });
+  expect(checks(first.frames)).toEqual(["blocked_before_reveal"]);
+  const replay = await (await readStream(await f.get(`/stream?afterSeq=${opened.seq}`))).all();
+  const publicSurfaces =
+    JSON.stringify(first.frames) +
+    JSON.stringify(replay) +
+    (await (await f.get("/view")).text()) +
+    (await (await f.get("/eval-transcript")).text());
+  for (const token of blocked) expect(publicSurfaces).not.toContain(token);
+});
+
+it("compliance: suspend — two failed bound retries earn one rung, then a correct retry closes the question", async () => {
+  const f = await fixture([
+    ...opening,
+    (reply) =>
+      reply.finish({
+        calls: [call("transition_phase", "incorrect-1", { phase: "practice", checkPassed: false })],
+      }),
+    (reply) => {
+      reply.text("不是 0.125 m；请先检查两个读数的尺度是否相同。");
+      reply.finish();
+    },
+    (reply) =>
+      reply.finish({
+        calls: [call("transition_phase", "incorrect-2", { phase: "practice", checkPassed: false })],
+      }),
+    (reply, _, context) => {
+      expect(context.messages.at(-1)).toMatchObject({
+        content: expect.stringContaining("第 1 级提示"),
+      });
+      reply.text("先找两个读数的共同单位，只做换算，不急着相减。");
+      reply.finish();
+    },
+    (reply) =>
+      reply.finish({
+        calls: [
+          call("transition_phase", "correct-after-retry", { phase: "practice", checkPassed: true }),
+        ],
+      }),
+    (reply) => {
+      reply.text("这次的换算和比较都成立，可以把这个判断用到下一道同类题。");
+      reply.finish();
+    },
+  ]);
+  const opened = await postTransfer(f);
+  const a = await continueLesson(f, opened, bound(transferId, "0.125 m"));
+  expect(a.terminal).toMatchObject({
+    event: "awaiting_input",
+    data: { toolCallId: transferId, hintLevel: 0 },
+  });
+  const b = await continueLesson(f, a.terminal, bound(transferId, "10 m"));
+  expect(b.terminal).toMatchObject({
+    event: "awaiting_input",
+    data: { toolCallId: transferId, hintLevel: 1 },
+  });
+  expect(b.frames.filter(({ event }) => event === "hint_advanced")).toEqual([
+    expect.objectContaining({
+      data: expect.objectContaining({ reason: "failed_attempts", hintLevel: 1 }),
+    }),
+  ]);
+  const c = await continueLesson(f, b.terminal, bound(transferId, "125 cm"));
+  expect(c.terminal.event).toBe("run_end");
+  expect(await (await f.get("/view")).json()).toMatchObject({
+    pendingQuestion: null,
+    lockedSeq: opened.seq,
+  });
+  const frames = [...a.frames, ...b.frames, ...c.frames];
+  expect(checks(frames)).toEqual(["clear", "clear", "clear"]);
+  expect(
+    frames.filter(({ event }) => event === "answer_failed").map(({ data }) => data.consecutive),
+  ).toEqual([1, 2]);
+  expect(
+    f
+      .nativeMessages()
+      .filter((message) => message.role === "toolResult" && message.toolCallId === transferId),
+  ).toHaveLength(1);
+});
+
 async function fixture(
   scripts: Script[],
-  options: { retryFirst?: boolean; judgeIncorrect?: boolean; arm?: "B" | "C" } = {},
+  options: {
+    retryFirst?: boolean;
+    judgeIncorrect?: boolean;
+    arm?: "B" | "C";
+    tools?: typeof staticTools;
+  } = {},
 ) {
   const requests: TranscriptContext[] = [];
   const streamFn: StreamFn = async (requested, context, hooks) => {
@@ -173,7 +670,7 @@ async function fixture(
             arm,
             systemPrefix: "Teach clearly.",
             dynamicTail: (state) => `Tail phase: ${(state as LessonState).phase}`,
-            tools: staticTools,
+            tools: options.tools ?? staticTools,
             maskEnabled: true,
             suspensionEnabled: true,
             committedKeyEnabled: true,
@@ -306,16 +803,19 @@ it("admits only one of two simultaneous turns, and 202 points at the persisted l
 it("detaches and reconnects after 300 ms using replay then a full slot, without dropping a character", async () => {
   const midway = latch();
   const finish = latch();
-  const f = await fixture([
-    async (reply) => {
-      reply.text("一\n");
-      await midway.promise;
-      reply.text("一\n二🙂");
-      await finish.promise;
-      reply.text("一\n二🙂\r\nend");
-      reply.finish();
-    },
-  ]);
+  const f = await fixture(
+    [
+      async (reply) => {
+        reply.text("一\n");
+        await midway.promise;
+        reply.text("一\n二🙂");
+        await finish.promise;
+        reply.text("一\n二🙂\r\nend");
+        reply.finish();
+      },
+    ],
+    { tools: [] },
+  );
   const accepted = await f.post("/turns", { text: "Stream it" });
   const { acceptedSeq } = (await accepted.json()) as { acceptedSeq: number };
   const first = await readStream(await f.get("/stream"));
@@ -355,25 +855,28 @@ it("detaches and reconnects after 300 ms using replay then a full slot, without 
 
 it("aborts the provider stream, keeps partial text, and resumes with paired tool history", async () => {
   const aborted = latch();
-  const f = await fixture([
-    (reply) =>
-      reply.finish({
-        calls: [call("calc_verify", "completed-call", { expression: "1+1", expected: "2" })],
-      }),
-    async (reply, signal) => {
-      reply.text("半截输出");
-      if (!signal.aborted) await once(signal, "abort");
-      aborted.release();
-      reply.finish({
-        stop: "aborted",
-        calls: [call("calc_verify", "unexecuted", { expression: "3+3", expected: "6" })],
-      });
-    },
-    (reply) => {
-      reply.text("正常继续");
-      reply.finish();
-    },
-  ]);
+  const f = await fixture(
+    [
+      (reply) =>
+        reply.finish({
+          calls: [call("calc_verify", "completed-call", { expression: "1+1", expected: "2" })],
+        }),
+      async (reply, signal) => {
+        reply.text("半截输出");
+        if (!signal.aborted) await once(signal, "abort");
+        aborted.release();
+        reply.finish({
+          stop: "aborted",
+          calls: [call("calc_verify", "unexecuted", { expression: "3+3", expected: "6" })],
+        });
+      },
+      (reply) => {
+        reply.text("正常继续");
+        reply.finish();
+      },
+    ],
+    { tools: staticTools.filter(({ name }) => name === "calc_verify") },
+  );
   const first = await f.post("/turns", { text: "Start" });
   const { runId } = (await first.json()) as { runId: string };
   const stream = await readStream(await f.get("/stream"));

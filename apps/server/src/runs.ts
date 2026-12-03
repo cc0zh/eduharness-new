@@ -2,10 +2,19 @@ import { randomUUID } from "node:crypto";
 import type { Agent, AgentEvent } from "@earendil-works/pi-agent-core";
 import {
   applyCheckTransition,
+  isHelpRequest,
   type NativeMessage,
   type PersistedMessage,
+  requestHint,
 } from "../../../packages/core/src/index.js";
 import { createRunAgent, type ServerRuntime } from "./agent-runtime.js";
+import {
+  type AnswerLock,
+  type Assistant,
+  detectAnswerLeak,
+  draftedLocks,
+  publicCandidate,
+} from "./answer-leak.js";
 import { observeRequests } from "./request-ledger.js";
 import {
   assistantText,
@@ -17,6 +26,7 @@ import {
 
 export type Turn =
   | { kind: "message"; text: string }
+  | { kind: "help"; toolCallId: string }
   | {
       kind: "tool_answer";
       toolCallId: string;
@@ -25,7 +35,6 @@ export type Turn =
       confidence: number;
     };
 
-type Assistant = Extract<NativeMessage, { role: "assistant" }>;
 type Slot = { messageId: string; seq: number; message: Assistant };
 
 class ActiveRun {
@@ -34,17 +43,21 @@ class ActiveRun {
   abortRequested = false;
   runningTool?: { toolCallId: string; toolName: string };
   slot?: Slot;
+  bufferDrafts = true;
   readonly writes: (() => void)[] = [];
 
   constructor(
     readonly session: StoredSession,
     private seq: number,
+    readonly locks: readonly AnswerLock[],
+    readonly hintOnly: boolean,
   ) {}
 
   nextSeq = () => ++this.seq;
 
   snapshot() {
-    if (!this.slot) return;
+    // Evaluate the entire candidate before exposing even the first fragment.
+    if (!this.slot || this.bufferDrafts || this.locks.length) return;
     return {
       runId: this.id,
       messageId: this.slot.messageId,
@@ -74,10 +87,17 @@ export class Runs {
       return { code: 409 as const, body: { error: "session_completed" } };
     if (!this.runtime) return { code: 503 as const, body: { error: "runtime_not_configured" } };
 
+    const { lesson, pendingToolCallId } = session;
+    const available =
+      pendingToolCallId ?? (lesson.retryCheck ? lesson.hint?.toolCallId : undefined);
+    const help =
+      turn.kind === "help" ||
+      (available && isHelpRequest(turn.kind === "message" ? turn.text : turn.answer));
+    const question = pendingToolCallId ? lesson.suspended : lesson.retryCheck;
     if (
-      turn.kind === "tool_answer"
-        ? turn.toolCallId !== session.pendingToolCallId || !session.lesson.suspended
-        : session.pendingToolCallId !== null
+      turn.kind === "message"
+        ? !!pendingToolCallId && !help
+        : turn.toolCallId !== available || !question
     ) {
       return {
         code: 409 as const,
@@ -85,49 +105,92 @@ export class Runs {
       };
     }
 
-    const run = new ActiveRun(session, this.store.lastSeq(sessionId));
+    const lock = this.store.commitment(sessionId, lesson.hint?.toolCallId);
+    if (help && (!question || !available || !lesson.hint || lock?.toolCallId !== available))
+      return { code: 409 as const, body: { error: "no_pending_question" } };
+    const revealed = new Set(this.store.reveals(sessionId).map(({ toolCallId }) => toolCallId));
+    const locks = [
+      lock,
+      ...[...revealed]
+        .filter((id) => id !== lock?.toolCallId)
+        .map((id) => this.store.commitment(sessionId, id)),
+    ].flatMap((row) =>
+      row
+        ? [
+            {
+              toolCallId: row.toolCallId,
+              answer: Buffer.from(row.bytes).toString("utf8"),
+              points: JSON.parse(row.pointsJson),
+              revealed: revealed.has(row.toolCallId),
+            },
+          ]
+        : [],
+    );
+    const run = new ActiveRun(session, this.store.lastSeq(sessionId), locks, !!help);
     const acceptedSeq = this.store.write(() => {
       const now = Date.now();
       session.status = "active";
       session.round += 1;
-      if (turn.kind === "tool_answer" && session.lesson.suspended) {
-        this.store.insertMessage(
-          this.record(run, {
-            role: "toolResult",
-            toolCallId: turn.toolCallId,
-            toolName: session.lesson.suspended.kind,
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify({
-                  answer: turn.answer,
-                  thinking: turn.thinking,
-                  confidence: turn.confidence,
-                }),
-              },
-            ],
-            isError: false,
-            timestamp: now,
-          }),
-          run.id,
+      if (help && question && available && lesson.hint) {
+        const hint = requestHint(lesson.hint);
+        session.lesson = { ...lesson, hint, suspended: question, retryCheck: undefined };
+        session.pendingToolCallId = available;
+      }
+      if (!help && turn.kind === "tool_answer" && question) {
+        // Only the first answer consumes the provider's outstanding tool call.
+        // Later attempts use the same question ID but are ordinary native user messages.
+        if (!lesson.hint?.wrongAttempts) {
+          this.store.insertMessage(
+            this.record(run, {
+              role: "toolResult",
+              toolCallId: turn.toolCallId,
+              toolName: question.kind,
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    answer: turn.answer,
+                    thinking: turn.thinking,
+                    confidence: turn.confidence,
+                  }),
+                },
+              ],
+              isError: false,
+              timestamp: now,
+            }),
+            run.id,
+          );
+        }
+        session.lesson = applyCheckTransition(
+          { ...lesson, suspended: question, retryCheck: undefined },
+          {
+            type: "answer",
+            answer: turn.answer,
+          },
         );
-        session.lesson = applyCheckTransition(session.lesson, {
-          type: "answer",
-          answer: turn.answer,
-        });
         session.pendingToolCallId = null;
       }
       const record = this.record(run, {
         role: "user",
-        content: turn.kind === "message" ? turn.text : turn.answer,
+        content:
+          turn.kind === "message" ? turn.text : turn.kind === "help" ? "请求提示" : turn.answer,
         timestamp: now,
-        ...(turn.kind === "tool_answer"
+        ...(!help && turn.kind === "tool_answer"
           ? { thought: turn.thinking, confidence: turn.confidence }
           : {}),
       });
       this.store.insertMessage(record, run.id);
       this.store.save(session);
       this.store.insertEvent(sessionId, run.id, run.nextSeq(), { type: "run_start" });
+      const nextHint = session.lesson.hint;
+      if (help && nextHint && nextHint.level !== lesson.hint?.level) {
+        this.store.insertEvent(sessionId, run.id, run.nextSeq(), {
+          type: "hint_advanced",
+          toolCallId: nextHint.toolCallId,
+          hintLevel: nextHint.level,
+          reason: "help",
+        });
+      }
       return record.seq;
     });
     this.active.set(sessionId, run);
@@ -215,6 +278,60 @@ export class Runs {
     let question: PendingQuestion | undefined;
     let suspendedLesson: StoredSession["lesson"] | undefined;
     const results: PersistedMessage[] = [];
+    const originalHint = session.lesson.hint;
+    let recordedHint = originalHint;
+    let precedingPublic = "";
+    const inspect = (message: Assistant) => {
+      const candidate = publicCandidate(message);
+      const contiguous = assistantText(message);
+      if (!candidate.trim()) return [];
+      const locks = [...run.locks, ...draftedLocks(message)];
+      return locks.map((lock) => ({
+        lock,
+        match:
+          detectAnswerLeak(candidate, lock) ??
+          (contiguous && contiguous !== candidate
+            ? detectAnswerLeak(contiguous, lock)
+            : undefined) ??
+          (precedingPublic
+            ? detectAnswerLeak(`${precedingPublic}\n${candidate}`, lock)
+            : undefined),
+      }));
+    };
+
+    const saveQuestionProgress = () => {
+      const next = session.lesson.hint;
+      const previous = recordedHint;
+      recordedHint = next;
+      if (
+        !previous ||
+        !next ||
+        next.toolCallId !== previous.toolCallId ||
+        next.wrongAttempts <= previous.wrongAttempts
+      )
+        return;
+      this.queueEvent(run, {
+        type: "answer_failed",
+        toolCallId: next.toolCallId,
+        consecutive: next.wrongAttempts,
+      });
+      if (next.level !== previous.level) {
+        this.queueEvent(run, {
+          type: "hint_advanced",
+          toolCallId: next.toolCallId,
+          hintLevel: next.level,
+          reason: "failed_attempts",
+        });
+        if (session.lesson.retryCheck)
+          session.lesson = {
+            ...session.lesson,
+            suspended: session.lesson.retryCheck,
+            retryCheck: undefined,
+          };
+      }
+      if (session.lesson.suspended && session.lesson.suspended.answer === undefined)
+        session.pendingToolCallId = next.toolCallId;
+    };
 
     const persistTurn = () => {
       const current = run.slot;
@@ -224,9 +341,32 @@ export class Runs {
       // from that assistant's batch; earlier completed batches remain paired.
       const { errorMessage: _providerError, ...native } = message;
       stopReason = run.abortRequested ? "aborted" : native.stopReason;
-      const record = { sessionId, messageId, seq, message: { ...native, stopReason } };
+      const checks = inspect(message);
+      const blocked = checks.some(({ match }) => !!match);
+      for (const { lock, match } of checks) {
+        this.queueEvent(run, {
+          type: "answer_check",
+          toolCallId: lock.toolCallId,
+          messageSeq: seq,
+          match,
+          outcome: !match
+            ? "clear"
+            : lock.revealed
+              ? "blocked_after_reveal"
+              : "blocked_before_reveal",
+        });
+      }
+      if (!blocked) precedingPublic += `\n${publicCandidate(message)}`;
+      // Drop the candidate itself, not just its text projection. SSE, X-Ray and
+      // eval all read the same durable, publishable native transcript.
+      const record = {
+        sessionId,
+        messageId,
+        seq,
+        message: { ...native, stopReason, content: blocked ? [] : native.content },
+      };
       run.writes.push(() => this.store.insertMessage(record, run.id));
-      if (stopReason !== "aborted" && stopReason !== "error") {
+      if (!blocked && stopReason !== "aborted" && stopReason !== "error") {
         for (const result of results)
           run.writes.push(() => this.store.insertMessage(result, run.id));
       }
@@ -235,12 +375,20 @@ export class Runs {
     };
 
     try {
-      if (!run.abortRequested) {
+      // At level 3 the runtime supplies the button instruction, not a model turn.
+      if (!run.abortRequested && !(run.hintOnly && originalHint?.level === 3)) {
         const teacher = runtime.teacher(session.arm);
         if (teacher.arm !== session.arm) throw new Error("Teacher configuration arm mismatch");
+        // A tool-capable reply can draft its first lock after emitting text.
+        // Never expose those deltas before the draft has been checked too.
+        run.bufferDrafts =
+          teacher.committedKeyEnabled &&
+          teacher.tools.some(({ name }) => name === "ask_check" || name === "pose_problem");
         const answered = session.lesson.suspended;
         const correct =
-          answered?.answer === undefined ? undefined : runtime.judgeAnswer?.(answered);
+          run.hintOnly || answered?.answer === undefined
+            ? undefined
+            : runtime.judgeAnswer?.(answered);
         const lesson =
           typeof correct === "boolean"
             ? applyCheckTransition(session.lesson, { type: "judge", correct })
@@ -269,7 +417,15 @@ export class Runs {
               this.notify(sessionId);
               return runtime.onToolExecuting?.(toolCallId, toolName);
             }),
-          (toolCallId) => !!this.store.commitment(sessionId, toolCallId),
+          (toolCallId) => !!this.store.commitmentMetadata(sessionId, toolCallId),
+          {
+            hintOnly:
+              run.hintOnly ||
+              (correct === false &&
+                lesson.suspended !== undefined &&
+                lesson.hint?.level !== originalHint?.level),
+            blocks: (message) => inspect(message).some(({ match }) => !!match),
+          },
         );
         run.agent = wired.agent;
         const onEvent = (event: AgentEvent) => {
@@ -318,11 +474,21 @@ export class Runs {
               results.push(this.record(run, event.message));
           }
           if (event.type === "turn_end") {
+            const pending = wired.pending();
             persistTurn();
             if (stopReason !== "aborted" && stopReason !== "error") {
-              question = wired.pending();
+              question = pending;
               if (question) suspendedLesson = wired.lesson();
-              else session.lesson = wired.lesson();
+              else {
+                const updated = wired.lesson();
+                // A graded failed check stays available for the next bound attempt.
+                // If this continuation had already reopened it for a hint, keep that binding.
+                session.lesson =
+                  session.pendingToolCallId && updated.retryCheck
+                    ? { ...updated, suspended: updated.retryCheck, retryCheck: undefined }
+                    : updated;
+                saveQuestionProgress();
+              }
             }
             // A suspended question and its terminal marker become visible together.
             if (!question) this.flush(run, () => this.store.save(session));
@@ -362,8 +528,27 @@ export class Runs {
         session.lesson = durableLesson;
         session.pendingToolCallId = pending.toolCallId;
         run.writes.push(() => {
-          if (key) this.store.insertCommitment(sessionId, pending.toolCallId, run.id, seq, key);
+          if (key)
+            this.store.insertCommitment(
+              sessionId,
+              pending.toolCallId,
+              run.id,
+              seq,
+              key,
+              durableLesson.suspended?.answerPoints,
+            );
           this.store.insertEvent(sessionId, run.id, seq, { type: "awaiting_input", ...pending });
+        });
+      } else if (session.pendingToolCallId && session.lesson.suspended) {
+        const hintLevel = session.lesson.hint?.level ?? 0;
+        this.queueEvent(run, {
+          type: "awaiting_input",
+          toolCallId: session.pendingToolCallId,
+          toolName: session.lesson.suspended.kind,
+          hintLevel,
+          canReveal: hintLevel === 3,
+          instruction:
+            hintLevel === 3 ? "你可以继续作答，或点击「看解析」查看这道题的解析。" : undefined,
         });
       } else {
         this.queueEvent(run, { type: "run_end" });

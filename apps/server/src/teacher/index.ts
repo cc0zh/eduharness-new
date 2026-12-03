@@ -12,7 +12,7 @@ function withoutSuspension(tool: ToolDefinition): ToolDefinition {
     required: readonly string[];
   };
   const { executionMode: _executionMode, ...definition } = tool;
-  const { committedKey: _, ...properties } = schema.properties;
+  const { committedKey: _, answerPoints: _points, ...properties } = schema.properties;
   return {
     ...definition,
     description: tool.name === "pose_problem" ? "Pose a transfer problem." : tool.description,

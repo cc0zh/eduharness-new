@@ -18,6 +18,9 @@ export function openDatabase(filename: string): DatabaseSync {
       lesson_json: "TEXT NOT NULL DEFAULT '{}'",
     });
     addColumns(database, "messages", { run_id: "TEXT" });
+    addColumns(database, "question_commitments", {
+      answer_points_json: "TEXT NOT NULL DEFAULT '[]'",
+    });
     addColumns(database, "run_telemetry", { run_id: "TEXT", seq: "INTEGER CHECK (seq > 0)" });
     database.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS telemetry_session_seq ON run_telemetry(session_id, seq)",

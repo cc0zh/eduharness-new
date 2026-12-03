@@ -1,3 +1,4 @@
+import { type HintState, recordWrongAttempt, startHints } from "./hint-state.js";
 import type { LessonPhase } from "./types.js";
 
 export interface PlanNode {
@@ -11,6 +12,18 @@ export interface PlanGraph {
   readonly edges: readonly { readonly from: string; readonly to: string }[];
 }
 
+export interface SuspendedQuestion {
+  readonly kind: "ask_check" | "pose_problem";
+  readonly nodeId?: string;
+  readonly questionType?: "diagnostic" | "retrieval" | "transfer";
+  readonly misconceptionTargets?: readonly string[];
+  readonly rubric?: string;
+  readonly committedKey: string;
+  readonly answerPoints?: readonly string[];
+  readonly prompt: string;
+  readonly answer?: string;
+}
+
 export interface LessonState {
   readonly phase: LessonPhase;
   readonly turnsInPhase?: number;
@@ -20,17 +33,10 @@ export interface LessonState {
   readonly postedTeachChecks?: readonly { readonly nodeId: string; readonly studentTurn: number }[];
   /** Coverage confirmed on entry to practice, not mastery. */
   readonly taughtNodes?: readonly string[];
-  readonly suspended?: {
-    readonly kind: "ask_check" | "pose_problem";
-    readonly nodeId?: string;
-    readonly questionType?: "diagnostic" | "retrieval" | "transfer";
-    readonly misconceptionTargets?: readonly string[];
-    readonly rubric?: string;
-    readonly committedKey: string;
-    readonly prompt: string;
-    readonly answer?: string;
-    readonly judged?: boolean;
-  };
+  readonly suspended?: SuspendedQuestion;
+  readonly hint?: HintState;
+  /** A failed check can be retried by ID without changing the existing check/phase handoff. */
+  readonly retryCheck?: SuspendedQuestion;
   readonly committedKey: string | null;
 }
 
@@ -41,6 +47,7 @@ export type CheckEvent =
       readonly questionType: "diagnostic" | "retrieval" | "transfer";
       readonly stem: string;
       readonly committedKey: string;
+      readonly answerPoints?: readonly string[];
       readonly misconceptionTargets: readonly string[];
     }
   | {
@@ -49,11 +56,14 @@ export type CheckEvent =
       readonly transferContext: string;
       readonly rubric: string;
       readonly committedKey: string;
+      readonly answerPoints?: readonly string[];
     }
+  | { readonly type: "locked"; readonly toolCallId: string }
   | { readonly type: "answer"; readonly answer: string }
   | { readonly type: "judge"; readonly correct: boolean };
 
 export function describeCheckTransition(state: LessonState, event: CheckEvent): string {
+  if (event.type === "locked") return `locked:${event.toolCallId}`;
   if (event.type === "ask_check") return `suspend:ask_check:${event.nodeId}:${event.stem}`;
   if (event.type === "pose_problem") return `suspend:pose_problem:${event.transferContext}`;
   if (event.type === "answer")
@@ -66,12 +76,14 @@ export function describeCheckTransition(state: LessonState, event: CheckEvent): 
 export function applyCheckTransition(state: LessonState, event: CheckEvent): LessonState {
   const keepCommitted = <T extends LessonState>(next: T): T =>
     state.committedKey === null ? next : { ...next, committedKey: state.committedKey };
+  if (event.type === "locked")
+    return { ...state, hint: startHints(event.toolCallId), retryCheck: undefined };
   if (event.type === "ask_check") {
     if (
       state.suspended ||
       !event.nodeId.trim() ||
       !event.stem.trim() ||
-      !event.committedKey ||
+      !event.committedKey.trim() ||
       !["diagnostic", "retrieval", "transfer"].includes(event.questionType) ||
       !Array.isArray(event.misconceptionTargets) ||
       !event.misconceptionTargets.every((target) => typeof target === "string")
@@ -86,6 +98,7 @@ export function applyCheckTransition(state: LessonState, event: CheckEvent): Les
         misconceptionTargets: [...event.misconceptionTargets],
         prompt: event.stem,
         committedKey: event.committedKey,
+        answerPoints: event.answerPoints,
       },
       committedKey: state.committedKey ?? event.committedKey,
     });
@@ -95,7 +108,7 @@ export function applyCheckTransition(state: LessonState, event: CheckEvent): Les
       state.suspended ||
       !event.transferContext.trim() ||
       !event.rubric.trim() ||
-      !event.committedKey
+      !event.committedKey.trim()
     )
       return state;
     return keepCommitted({
@@ -106,6 +119,7 @@ export function applyCheckTransition(state: LessonState, event: CheckEvent): Les
         prompt: event.transferContext,
         rubric: event.rubric,
         committedKey: event.committedKey,
+        answerPoints: event.answerPoints,
       },
       committedKey: state.committedKey ?? event.committedKey,
     });
@@ -117,9 +131,12 @@ export function applyCheckTransition(state: LessonState, event: CheckEvent): Les
       ? { ...state, suspended: { ...state.suspended, answer: event.answer } }
       : state;
   if (!state.suspended) return state;
+  const retry = { ...state.suspended, answer: undefined };
   const next = {
     ...state,
-    suspended: undefined,
+    suspended: !event.correct && state.hint && retry.kind === "pose_problem" ? retry : undefined,
+    retryCheck: !event.correct && state.hint && retry.kind === "ask_check" ? retry : undefined,
+    hint: !event.correct && state.hint ? recordWrongAttempt(state.hint) : state.hint,
     completedChecks:
       event.correct &&
       state.suspended.kind === "ask_check" &&

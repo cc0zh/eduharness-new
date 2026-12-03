@@ -38,6 +38,13 @@ const toolDefinitions = [
         questionType: StringEnum(["diagnostic", "retrieval", "transfer"] as const),
         stem: { type: "string" },
         committedKey: { type: "string" },
+        answerPoints: {
+          type: "array",
+          description:
+            "Private final answers or decisive answer wording to check; omit allowed hints and question givens.",
+          items: { type: "string", minLength: 1 },
+          maxItems: 16,
+        },
         misconceptionTargets: { type: "array", items: { type: "string" } },
       },
       required: ["nodeId", "questionType", "stem", "committedKey", "misconceptionTargets"],
@@ -101,6 +108,13 @@ const toolDefinitions = [
         transferContext: { type: "string" },
         rubric: { type: "string" },
         committedKey: { type: "string" },
+        answerPoints: {
+          type: "array",
+          description:
+            "Private final answers or decisive answer wording to check; omit allowed hints and question givens.",
+          items: { type: "string", minLength: 1 },
+          maxItems: 16,
+        },
       },
       required: ["nodeId", "transferContext", "rubric", "committedKey"],
       additionalProperties: false,
@@ -110,7 +124,7 @@ const toolDefinitions = [
     name: "transition_phase",
     label: "Transition lesson phase",
     description:
-      "Move to the next lesson phase. After an ask_check answer, compare it to the original question and key, then submit checkPassed. Use the current phase to record the decision without advancing.",
+      "Move to the next lesson phase. After a question is answered, compare it to the original question and key, then submit checkPassed. Use the current phase to record the decision without advancing.",
     parameters: {
       type: "object",
       properties: {
