@@ -47,6 +47,7 @@ export async function runLesson(
   secrets: Set<string>,
   signal?: AbortSignal,
   transferMaterial?: string,
+  includePrivateLocks = false,
 ): Promise<Lesson> {
   if (input.arm !== "S")
     return runControl(input, provider, apiKey, budget, secrets, signal, transferMaterial);
@@ -56,7 +57,7 @@ export async function runLesson(
   const { models } = provider;
   using database = openDatabase(":memory:");
   const store = new SessionStore(database);
-  const compliance = lessonCompliance(store);
+  const compliance = lessonCompliance(store, includePrivateLocks);
   if (budget.stopped) {
     return {
       stop: "budget",
@@ -260,7 +261,7 @@ async function studentReply(
   return text;
 }
 
-async function runControl(
+export async function runControl(
   input: LessonInput,
   provider: Provider,
   apiKey: string,

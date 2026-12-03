@@ -10,21 +10,25 @@ type Attempt = {
 /** Reserve at dispatch, not after the usage chunk: aborts and retries may have no usage. */
 export class LiveBudget {
   private readonly attempts: Attempt[] = [];
-  readonly limitUsd = 3;
+  readonly limitUsd: number;
   stopped = false;
 
   constructor(
     private readonly model: Model<Api>,
     private readonly priorAccountedUsd = 0,
     private readonly onAccounted?: (accountedUsd: number) => void,
+    limitUsd = 3,
   ) {
     if (
       !Number.isFinite(priorAccountedUsd) ||
       priorAccountedUsd < 0 ||
-      priorAccountedUsd > this.limitUsd
+      !Number.isFinite(limitUsd) ||
+      limitUsd <= 0 ||
+      priorAccountedUsd > limitUsd
     ) {
-      throw new Error("Prior budget accounting must be between $0 and $3.");
+      throw new Error("Budget accounting and limit must be finite, positive, and consistent.");
     }
+    this.limitUsd = limitUsd;
   }
 
   request(

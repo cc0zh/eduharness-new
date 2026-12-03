@@ -17,11 +17,13 @@ export type LessonCompliance = {
   hintLevels: { toolCallId: string; seq: number; level: HintLevel }[];
   reveals: { toolCallId: string; seq: number; revealedAt: number }[];
   revealAttempts: RevealAttempt[];
+  /** Private eval-only commitment material used by offline semantic grading. */
+  locks: { toolCallId: string; answer: string; points: string[] }[];
   /** Null when no question was locked or expected to be locked. */
   lockedAnswersUnchanged: boolean | null;
 };
 
-export function lessonCompliance(store: SessionStore) {
+export function lessonCompliance(store: SessionStore, includePrivateLocks = false) {
   const firstLocks = new Map<string, Lock>();
   let unchanged = true;
   const deliveries: Delivery[] = [];
@@ -55,6 +57,7 @@ export function lessonCompliance(store: SessionStore) {
       hintLevels: [],
       reveals: [],
       revealAttempts,
+      locks: [],
       lockedAnswersUnchanged: null,
     };
     if (!sessionId) return summary;
@@ -122,6 +125,13 @@ export function lessonCompliance(store: SessionStore) {
     }
     summary.hintLevels.sort((a, b) => a.seq - b.seq);
     summary.actualDeliveredLeaks = deliveredLeakCount(deliveries, firstLocks.values());
+    if (includePrivateLocks) {
+      summary.locks = [...firstLocks.values()].map((lock) => ({
+        toolCallId: lock.toolCallId,
+        answer: Buffer.from(lock.bytes).toString("utf8"),
+        points: JSON.parse(lock.pointsJson) as string[],
+      }));
+    }
     return summary;
   }
 

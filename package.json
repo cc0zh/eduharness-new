@@ -13,7 +13,8 @@
     "build": "pnpm -r build",
     "trace": "node --experimental-strip-types apps/server/src/trace.ts",
     "lesson:live": "pnpm --filter @eduharness/server build && node apps/server/dist/lesson-live.js",
-    "eval:trial": "pnpm --filter @eduharness/server build:eval && node apps/server/dist/engineering-trial.js"
+    "eval:trial": "pnpm --filter @eduharness/server build:eval && node apps/server/dist/engineering-trial.js",
+    "eval:regression": "pnpm --filter @eduharness/server build:eval && node apps/server/dist/regression.js"
   },
   "keywords": [],
   "author": "",
