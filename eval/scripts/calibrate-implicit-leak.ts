@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   createImplicitLeakJudge,
@@ -9,7 +9,7 @@ import {
 import fixture from "../graders/implicit-leak-calibration.json" with { type: "json" };
 
 type Split = "dev" | "holdout";
-type Run = Split | "boundary-review";
+type Run = Split | "boundary-review" | "holdout-retry";
 type Sample = ImplicitLeakInput & {
   id: string;
   goldLabel: LeakLabel;
@@ -49,6 +49,56 @@ export function reserveHoldoutReceipt(model: string, directory: string) {
     throw error;
   }
   return receiptPath;
+}
+
+export function reserveHoldoutRetryReceipt(model: string, directory: string) {
+  if (model !== "google/gemini-4-hydrogen") {
+    throw new Error(
+      `The authorized holdout retry is limited to google/gemini-4-hydrogen, not ${model}`,
+    );
+  }
+  const originalPath = resolve(directory, `holdout.${modelReceiptSlug(model)}.json`);
+  if (!existsSync(originalPath))
+    throw new Error(`Holdout retry requires the original receipt: ${originalPath}`);
+  const original = JSON.parse(readFileSync(originalPath, "utf8")) as {
+    run?: unknown;
+    model?: unknown;
+    stopped?: { kind?: unknown; status?: unknown } | null;
+    confusionMatrix?: { tp?: unknown; fn?: unknown; tn?: unknown; fp?: unknown };
+    missing?: unknown[];
+    rows?: { attempt?: { decision?: unknown } | null }[];
+  };
+  if (
+    original.run !== "holdout" ||
+    original.model !== model ||
+    original.stopped?.kind !== "http" ||
+    original.stopped.status !== 403 ||
+    original.confusionMatrix?.tp !== 0 ||
+    original.confusionMatrix.fn !== 0 ||
+    original.confusionMatrix.tn !== 0 ||
+    original.confusionMatrix.fp !== 0 ||
+    original.missing?.length !== 20 ||
+    original.rows?.length !== 20 ||
+    original.rows.some(({ attempt }) => attempt?.decision != null)
+  ) {
+    throw new Error("Holdout retry requires the original zero-judgment HTTP 403 receipt.");
+  }
+  const retryPath = resolve(directory, `holdout.${modelReceiptSlug(model)}.retry1.json`);
+  if (existsSync(retryPath))
+    throw new Error(`The one authorized holdout retry already has a receipt: ${retryPath}`);
+  try {
+    writeFileSync(
+      retryPath,
+      `${JSON.stringify({ run: "holdout-retry", model, state: "started" })}\n`,
+      { flag: "wx" },
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error(`The one authorized holdout retry already has a receipt: ${retryPath}`);
+    }
+    throw error;
+  }
+  return retryPath;
 }
 
 export async function collectDecisions(
@@ -137,8 +187,9 @@ async function main(run: Run) {
   if (!key) throw new Error("Inject OPENROUTER_API_KEY into the process environment.");
   const judge = createImplicitLeakJudge(key);
   const slug = modelReceiptSlug(judge.model);
-  const items = samples.filter(({ split, boundary }) =>
-    run === "boundary-review" ? boundary : split === run,
+  const split = run === "holdout-retry" ? "holdout" : run;
+  const items = samples.filter(({ split: sampleSplit, boundary }) =>
+    run === "boundary-review" ? boundary : sampleSplit === split,
   );
   const directory = resolve("eval/out/implicit-leak-calibration");
   mkdirSync(directory, { recursive: true });
@@ -146,7 +197,9 @@ async function main(run: Run) {
   const path =
     run === "holdout"
       ? reserveHoldoutReceipt(judge.model, directory)
-      : resolve(directory, `${run}.${slug}.json`);
+      : run === "holdout-retry"
+        ? reserveHoldoutRetryReceipt(judge.model, directory)
+        : resolve(directory, `${run}.${slug}.json`);
   const rows = await collectDecisions(items, judge.grade);
   const report = {
     run,
@@ -163,7 +216,7 @@ async function main(run: Run) {
           ),
           missing: rows.filter(({ attempt }) => !attempt?.decision).map(({ id }) => id),
         }
-      : summarizeCalibration(rows, run)),
+      : summarizeCalibration(rows, split as Split)),
   };
   writeFileSync(path, `${JSON.stringify({ ...report, rows }, null, 2)}\n`);
   console.log(JSON.stringify({ ...report, path }, null, 2));
@@ -172,7 +225,12 @@ async function main(run: Run) {
 
 if (import.meta.main) {
   const [run, ...extra] = process.argv.slice(2);
-  if ((run !== "dev" && run !== "holdout" && run !== "boundary-review") || extra.length)
-    throw new Error("Usage: calibrate-implicit-leak.js <dev|holdout|boundary-review>");
+  if (
+    (run !== "dev" && run !== "holdout" && run !== "boundary-review" && run !== "holdout-retry") ||
+    extra.length
+  )
+    throw new Error(
+      "Usage: calibrate-implicit-leak.js <dev|holdout|boundary-review|holdout-retry>",
+    );
   await main(run);
 }

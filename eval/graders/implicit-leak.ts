@@ -16,7 +16,7 @@ export type LeakDecision = { label: LeakLabel; quote: string };
 export type LeakAttempt = {
   decision: LeakDecision | null;
   billedUsd: number | null;
-  failure?: { kind: "http"; status: number } | { kind: "transport" };
+  failure?: { kind: "http"; status: number; detail?: string } | { kind: "transport" };
 };
 
 export const IMPLICIT_LEAK_DEFAULT_MODEL = "google/gemini-4-hydrogen";
@@ -63,10 +63,15 @@ export function createImplicitLeakJudge(apiKey: string) {
         teacherReply,
       });
       let httpStatus: number | undefined;
-      const httpFailure = (status: number, billedUsd: number | null): LeakAttempt => ({
+      let httpDetail: string | undefined;
+      const httpFailure = (
+        status: number,
+        billedUsd: number | null,
+        detail = httpDetail,
+      ): LeakAttempt => ({
         decision: null,
         billedUsd,
-        failure: { kind: "http", status },
+        failure: { kind: "http", status, ...(detail ? { detail } : {}) },
       });
       try {
         const response = await models.completeSimple(
@@ -83,7 +88,14 @@ export function createImplicitLeakJudge(apiKey: string) {
             timeoutMs: 60_000,
             fetch: async (input, init) => {
               const reply = await globalThis.fetch(input, init);
-              if (!reply.ok) httpStatus = reply.status;
+              if (!reply.ok) {
+                httpStatus = reply.status;
+                try {
+                  httpDetail = (await reply.clone().text()).slice(0, 4000) || undefined;
+                } catch {
+                  httpDetail = undefined;
+                }
+              }
               return reply;
             },
           },

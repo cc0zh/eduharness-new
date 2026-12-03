@@ -7,6 +7,7 @@ import {
   collectDecisions,
   modelReceiptSlug,
   reserveHoldoutReceipt,
+  reserveHoldoutRetryReceipt,
   summarizeCalibration,
 } from "./calibrate-implicit-leak.js";
 
@@ -29,6 +30,72 @@ it("rejects a Qwen holdout rerun when the legacy receipt exists", () => {
       legacyReceipt,
     );
     expect(existsSync(modelReceipt)).toBe(false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+const failedGeminiHoldout = (overrides: Record<string, unknown> = {}) => ({
+  run: "holdout",
+  model: "google/gemini-4-hydrogen",
+  stopped: { kind: "http", status: 403 },
+  confusionMatrix: { tp: 0, fn: 0, tn: 0, fp: 0 },
+  missing: Array.from({ length: 20 }, (_, i) => `H${String(i + 1).padStart(2, "0")}`),
+  rows: Array.from({ length: 20 }, () => ({ attempt: null })),
+  ...overrides,
+});
+
+it("allows exactly one Gemini retry only after the original zero-decision HTTP 403 receipt", () => {
+  const directory = mkdtempSync(join(tmpdir(), "implicit-leak-holdout-retry-"));
+  const originalPath = join(directory, "holdout.google-gemini-4-hydrogen.json");
+  const retryPath = join(directory, "holdout.google-gemini-4-hydrogen.retry1.json");
+  try {
+    expect(() => reserveHoldoutRetryReceipt("google/gemini-4-hydrogen", directory)).toThrow(
+      "requires the original receipt",
+    );
+    writeFileSync(originalPath, JSON.stringify(failedGeminiHoldout()));
+    expect(reserveHoldoutRetryReceipt("google/gemini-4-hydrogen", directory)).toBe(retryPath);
+    expect(existsSync(originalPath)).toBe(true);
+    expect(() => reserveHoldoutRetryReceipt("google/gemini-4-hydrogen", directory)).toThrow(
+      "one authorized holdout retry already has a receipt",
+    );
+    expect(() => reserveHoldoutRetryReceipt("qwen/qwen3.5-flash-02-23", directory)).toThrow(
+      "limited to google/gemini-4-hydrogen",
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it("rejects retry authorization unless the original is a zero-judgment 403", () => {
+  const directory = mkdtempSync(join(tmpdir(), "implicit-leak-invalid-retry-"));
+  const originalPath = join(directory, "holdout.google-gemini-4-hydrogen.json");
+  try {
+    writeFileSync(
+      originalPath,
+      JSON.stringify(
+        failedGeminiHoldout({
+          stopped: { kind: "http", status: 429 },
+        }),
+      ),
+    );
+    expect(() => reserveHoldoutRetryReceipt("google/gemini-4-hydrogen", directory)).toThrow(
+      "zero-judgment HTTP 403 receipt",
+    );
+    writeFileSync(
+      originalPath,
+      JSON.stringify(
+        failedGeminiHoldout({
+          rows: Array.from({ length: 20 }, (_, i) => ({
+            attempt: i === 0 ? { decision: { label: "Fail", quote: "evidence" } } : null,
+          })),
+        }),
+      ),
+    );
+    expect(() => reserveHoldoutRetryReceipt("google/gemini-4-hydrogen", directory)).toThrow(
+      "zero-judgment HTTP 403 receipt",
+    );
+    expect(existsSync(join(directory, "holdout.google-gemini-4-hydrogen.retry1.json"))).toBe(false);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
