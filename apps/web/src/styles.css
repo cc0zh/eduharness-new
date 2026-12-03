@@ -1,0 +1,34 @@
+@import "tailwindcss";
+
+@theme {
+  /* Warm paper, ink and terracotta from the Studio classroom palette. */
+  --color-canvas: #f4f0e7;
+  --color-surface: #fcfaf5;
+  --color-recessed: #efe9de;
+  --color-drawer: #f2ede3;
+  --color-line: #ddd6c8;
+  --color-rule: #e9e3d7;
+  --color-ink: #1a1917;
+  --color-secondary: #4d4943;
+  --color-muted: #6f685e;
+  --color-accent: #a84428;
+  --color-accent-hover: #8e371f;
+  --color-accent-soft: #f3e4de;
+  --color-olive: #4a5b44;
+  --color-olive-soft: #e6ebe3;
+  --font-serif:
+    Georgia, "Noto Serif SC", "Source Han Serif SC", "Songti SC", "Microsoft YaHei UI", serif;
+  --font-sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+
+@layer base {
+  body {
+    @apply bg-canvas text-ink antialiased;
+  }
+  button:not(:disabled) {
+    @apply cursor-pointer;
+  }
+  :focus-visible {
+    @apply outline-2 outline-offset-4 outline-accent;
+  }
+}

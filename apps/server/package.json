@@ -7,6 +7,7 @@
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
+    "demo:desk": "esbuild scripts/desk-demo.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/desk-demo.js && node scripts/copy-schema.mjs && node dist/desk-demo.js",
     "build": "esbuild src/index.ts src/server.ts src/lesson-live.ts --bundle --platform=node --format=esm --packages=external --outdir=dist && node scripts/copy-schema.mjs",
     "build:eval": "esbuild eval-provider=../../eval/provider.ts gate-ab=../../eval/scripts/gate-ab.ts engineering-trial=../../eval/scripts/engineering-trial.ts --bundle --platform=node --format=esm --packages=external --outdir=dist && node scripts/copy-schema.mjs"
   },
