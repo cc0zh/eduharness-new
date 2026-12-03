@@ -20,6 +20,24 @@ pnpm eval:trial
 
 历史三臂门禁、统计、盲核与 sealed 协议保留供追溯，不纳入发布构建或测试。可用 `pnpm exec vitest run eval/preregistration.test.ts eval/graders/blind.test.ts eval/scripts/gate-ab.test.ts eval/scripts/statistics.test.ts` 手动复查历史口径及冻结的 Markdown 和 JSON，不调用模型。
 
+## 离线隐式泄露裁判校准
+
+按 [成功标准](../docs/success.md) 的「公开输出检查」、硬规则 4 和第 2 层「校准」执行。`apps/server/src/answer-leak.ts` 仍只负责在线确定性拦截，同步、零模型预算，不阻塞 SSE；`graders/implicit-leak.ts` 是离线语义判定，不接入公开输出。确定性拦截不能替代隐式判定，离线结果不能证明线上已测得隐式防漏能力。
+
+`graders/implicit-leak-calibration.json` 在调用裁判前单独冻结：36 条原创题，逐条给出标签和理由，按题族分为调试集 16 条、保留集 20 条。裁判只见题干、提示等级、锁定答案与要点、当轮学生原话和一条教师回复；Pass / Fail 均须附教师回复中的非空连续原话，缺失或错引记缺判。Fail（发生泄露）是正类。材料是原创题，不使用 TeachArena 题目或该数据集内容。
+
+从仓库根目录构建并运行；在进程环境提供 `OPENROUTER_API_KEY`，或在 `node` 后加 `--env-file=<本地凭据文件>`：
+
+```sh
+pnpm --filter @eduharness/server build:eval
+node apps/server/dist/calibrate-implicit-leak.js dev
+node apps/server/dist/calibrate-implicit-leak.js holdout
+```
+
+沿用工程裁判的 `EVAL_JUDGE_MODEL` 接线，裁判须与 DeepSeek 教师不同家族。只在 `dev` 上迭代，冻结裁判后 `holdout` 只执行一次；脚本在 `eval/out/implicit-leak-calibration/holdout.json` 留下首次执行记录。按保留集已判条目报告 TP、FN、TN、FP、TPR 的分母 TP+FN、TNR 的分母 TN+FP，以及缺判。仅当两项均 ≥90%、分母非空且零缺判时采用；否则离线材料全量人工审核，未审核不得算通过。此门槛不用于教学评分。
+
+另用 `EVAL_JUDGE_MODEL` 指定不同家族的模型运行 `boundary-review`，只记录边界例分歧供人工复核，不改金标签、不作第二道门槛。结果、逐例判定和提供商计费回执写到 `eval/out/implicit-leak-calibration/`；HTTP 错误立即停止，不补跑。缺少回执时不把估算当实际支出。
+
 ## 历史裁判试跑结论（非正式校准）
 
 同一批六节公开课的全量 v1.2 判分中，Qwen3.5 Flash 有 **16** 条锚点违规，其中 **8** 条角色错引；Gemini 3 Flash Preview 有 **25** 条违规，角色错引 **0**，但有 **8** 条未知或畸形编号。两者失败模式不同，均未达标；修正个别迁移判断不等于总体校准成功。工程默认使用 Qwen 仅供试跑，不构成现行标准的裁判校准证据。

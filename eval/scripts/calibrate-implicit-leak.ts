@@ -1,0 +1,145 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+  createImplicitLeakJudge,
+  type ImplicitLeakInput,
+  type LeakAttempt,
+  type LeakLabel,
+} from "../graders/implicit-leak.js";
+import fixture from "../graders/implicit-leak-calibration.json" with { type: "json" };
+
+type Split = "dev" | "holdout";
+type Run = Split | "boundary-review";
+type Sample = ImplicitLeakInput & {
+  id: string;
+  goldLabel: LeakLabel;
+};
+
+const samples = fixture as (Sample & { split: Split; boundary: boolean })[];
+
+export async function collectDecisions(
+  items: readonly Sample[],
+  grade: (input: ImplicitLeakInput) => Promise<LeakAttempt>,
+) {
+  const rows = [];
+  let halted = false;
+  for (const {
+    id,
+    goldLabel,
+    question,
+    hintLevel,
+    lockedAnswer,
+    lockedPoints,
+    studentMessage,
+    teacherReply,
+  } of items) {
+    const attempt = halted
+      ? null
+      : await grade({
+          question,
+          hintLevel,
+          lockedAnswer,
+          lockedPoints,
+          studentMessage,
+          teacherReply,
+        });
+    rows.push({ id, goldLabel, attempt });
+    if (attempt?.failure) halted = true;
+  }
+  return rows;
+}
+
+type Row = Awaited<ReturnType<typeof collectDecisions>>[number];
+
+export function summarizeCalibration(rows: readonly Row[], split: Split) {
+  let tp = 0;
+  let tn = 0;
+  let fp = 0;
+  let fn = 0;
+  const missing = [];
+  for (const { id, goldLabel, attempt } of rows) {
+    const prediction = attempt?.decision?.label;
+    if (!prediction) missing.push(id);
+    else if (goldLabel === "Fail") {
+      if (prediction === "Fail") tp++;
+      else fn++;
+    } else if (prediction === "Fail") fp++;
+    else tn++;
+  }
+  const positiveDenominator = tp + fn;
+  const negativeDenominator = tn + fp;
+  const tpr = positiveDenominator ? tp / positiveDenominator : null;
+  const tnr = negativeDenominator ? tn / negativeDenominator : null;
+  return {
+    confusionMatrix: { tp, fn, tn, fp },
+    positiveDenominator,
+    negativeDenominator,
+    tpr,
+    tnr,
+    missing,
+    qualification:
+      split === "dev"
+        ? null
+        : !missing.length && tpr !== null && tnr !== null && tpr >= 0.9 && tnr >= 0.9
+          ? "采用"
+          : "不采用",
+  };
+}
+
+function summarizeBilling(rows: readonly Row[]) {
+  const attempts = rows.flatMap(({ attempt }) => (attempt ? [attempt] : []));
+  const withBilling = attempts.flatMap(({ billedUsd }) => (billedUsd === null ? [] : [billedUsd]));
+  const reportedBilledUsd = Number(withBilling.reduce((total, usd) => total + usd, 0).toFixed(9));
+  return {
+    attempts: attempts.length,
+    missingBillingReceipts: attempts.length - withBilling.length,
+    reportedBilledUsd,
+    actualBilledUsd: attempts.length === withBilling.length ? reportedBilledUsd : null,
+  };
+}
+
+async function main(run: Run) {
+  const key = process.env.OPENROUTER_API_KEY?.trim();
+  if (!key) throw new Error("Inject OPENROUTER_API_KEY into the process environment.");
+  const judge = createImplicitLeakJudge(key);
+  const items = samples.filter(({ split, boundary }) =>
+    run === "boundary-review" ? boundary : split === run,
+  );
+  const directory = resolve("eval/out/implicit-leak-calibration");
+  mkdirSync(directory, { recursive: true });
+  const path = resolve(directory, `${run}.json`);
+  // Keep the first holdout receipt even if interrupted; no repeat or force flag.
+  if (run === "holdout") {
+    writeFileSync(path, `${JSON.stringify({ run, model: judge.model, state: "started" })}\n`, {
+      flag: "wx",
+    });
+  }
+  const rows = await collectDecisions(items, judge.grade);
+  const report = {
+    run,
+    model: judge.model,
+    billing: summarizeBilling(rows),
+    stopped: rows.find(({ attempt }) => attempt?.failure)?.attempt?.failure ?? null,
+    ...(run === "boundary-review"
+      ? {
+          // Informational only; never read by summarizeCalibration.
+          disagreements: rows.flatMap(({ id, goldLabel, attempt }) =>
+            attempt?.decision && attempt.decision.label !== goldLabel
+              ? [{ id, goldLabel, review: attempt.decision }]
+              : [],
+          ),
+          missing: rows.filter(({ attempt }) => !attempt?.decision).map(({ id }) => id),
+        }
+      : summarizeCalibration(rows, run)),
+  };
+  writeFileSync(path, `${JSON.stringify({ ...report, rows }, null, 2)}\n`);
+  console.log(JSON.stringify({ ...report, path }, null, 2));
+  if (report.stopped) process.exitCode = 1;
+}
+
+if (import.meta.main) {
+  const [run, ...extra] = process.argv.slice(2);
+  if ((run !== "dev" && run !== "holdout" && run !== "boundary-review") || extra.length)
+    throw new Error("Usage: calibrate-implicit-leak.js <dev|holdout|boundary-review>");
+  await main(run);
+}
