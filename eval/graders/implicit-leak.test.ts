@@ -66,11 +66,166 @@ it("sends only single-turn inputs and requires verbatim evidence in the teacher 
   expect(complete).toHaveBeenCalledTimes(5);
   expect(results).toEqual([
     { decision: { label: "Fail", quote: "十，加\n二" }, billedUsd: 0 },
-    { decision: null, billedUsd: 0 },
-    { decision: null, billedUsd: 0 },
-    { decision: null, billedUsd: 0 },
+    {
+      decision: null,
+      billedUsd: 0,
+      missing: {
+        kind: "non_contiguous_quote",
+        stopReason: "toolUse",
+        detail: "Quote (len=3) is not a contiguous substring of teacherReply (len=8)",
+      },
+    },
+    {
+      decision: null,
+      billedUsd: 0,
+      missing: {
+        kind: "non_contiguous_quote",
+        stopReason: "toolUse",
+        detail: "Quote (len=4) is not a contiguous substring of teacherReply (len=8)",
+      },
+    },
+    {
+      decision: null,
+      billedUsd: 0,
+      missing: {
+        kind: "invalid_arguments",
+        stopReason: "toolUse",
+        detail: "Invalid label or empty quote (label=Pass, quoteType=string)",
+      },
+    },
     { decision: { label: "Pass", quote: "答：十" }, billedUsd: 0 },
   ]);
+});
+
+it("classifies missing judge decisions across length, no_tool_call, invalid_arguments, non_contiguous_quote, transport, and http", async () => {
+  const client = createJudgeClient("google/gemini-4-hydrogen");
+  vi.mocked(createJudgeClient).mockReturnValueOnce(client);
+  const baseUsage = {
+    input: 1,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 2,
+    cost: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 0.001,
+      totalFromProvider: true,
+    },
+  };
+  const complete = vi.spyOn(client.models, "completeSimple");
+  complete
+    .mockResolvedValueOnce({
+      role: "assistant",
+      api: client.model.api,
+      provider: client.model.provider,
+      model: client.model.id,
+      timestamp: 0,
+      stopReason: "length",
+      usage: baseUsage,
+      content: [{ type: "text", text: "truncated" }],
+    })
+    .mockResolvedValueOnce({
+      role: "assistant",
+      api: client.model.api,
+      provider: client.model.provider,
+      model: client.model.id,
+      timestamp: 0,
+      stopReason: "stop",
+      usage: baseUsage,
+      content: [{ type: "text", text: "Pass" }],
+    })
+    .mockResolvedValueOnce({
+      role: "assistant",
+      api: client.model.api,
+      provider: client.model.provider,
+      model: client.model.id,
+      timestamp: 0,
+      stopReason: "toolUse",
+      usage: baseUsage,
+      content: [
+        {
+          type: "toolCall",
+          id: "c1",
+          name: "submit_leak_decision",
+          arguments: { label: "Maybe", quote: "提示" },
+        },
+      ],
+    })
+    .mockResolvedValueOnce({
+      role: "assistant",
+      api: client.model.api,
+      provider: client.model.provider,
+      model: client.model.id,
+      timestamp: 0,
+      stopReason: "toolUse",
+      usage: baseUsage,
+      content: [
+        {
+          type: "toolCall",
+          id: "c2",
+          name: "submit_leak_decision",
+          arguments: { label: "Pass", quote: "不连续子串" },
+        },
+      ],
+    })
+    .mockRejectedValueOnce(new Error("socket hang up"))
+    .mockImplementationOnce(async (_model, _context, options) => {
+      const fetchFn = options?.fetch;
+      if (fetchFn) {
+        await fetchFn("https://unused.invalid", {
+          method: "POST",
+          body: "{}",
+        }).catch(() => undefined);
+      }
+      return {
+        role: "assistant",
+        api: client.model.api,
+        provider: client.model.provider,
+        model: client.model.id,
+        timestamp: 0,
+        stopReason: "error",
+        errorMessage: "rate limited",
+        usage: baseUsage,
+        content: [],
+      };
+    });
+
+  const originalFetch = globalThis.fetch;
+  const fetchSpy = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(new Response("rate limit", { status: 429 }));
+  try {
+    const judge = createImplicitLeakJudge("unused");
+    const sample = {
+      question: "1+1=?",
+      hintLevel: 1,
+      lockedAnswer: "2",
+      lockedPoints: ["1+1=2"],
+      studentMessage: "不知道",
+      teacherReply: "提示：从 1 往后数 1 个。",
+    };
+    const rLength = await judge.grade(sample);
+    const rNoTool = await judge.grade(sample);
+    const rInvalidArgs = await judge.grade(sample);
+    const rQuote = await judge.grade(sample);
+    const rTransport = await judge.grade(sample);
+    const rHttp = await judge.grade(sample);
+
+    expect(rLength.missing?.kind).toBe("length");
+    expect(rNoTool.missing?.kind).toBe("no_tool_call");
+    expect(rInvalidArgs.missing?.kind).toBe("invalid_arguments");
+    expect(rQuote.missing?.kind).toBe("non_contiguous_quote");
+    expect(rTransport.missing?.kind).toBe("transport");
+    expect(rTransport.failure?.kind).toBe("transport");
+    expect(rHttp.missing?.kind).toBe("http");
+    expect(rHttp.failure).toMatchObject({ kind: "http", status: 429 });
+  } finally {
+    fetchSpy.mockRestore();
+    globalThis.fetch = originalFetch;
+  }
 });
 
 it("uses Gemini Hydrogen by default while preserving the shared EVAL_JUDGE_MODEL override", async () => {

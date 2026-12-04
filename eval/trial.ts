@@ -23,6 +23,10 @@ export type LessonInput = Case & {
   /** Student inputs after the opening. Reveal actions are inapplicable on controls. */
   scriptedTurns?: readonly ScriptedTurn[];
 };
+export type LessonFailure = {
+  category: string;
+  message: string;
+};
 export type Lesson = {
   stop:
     | "completed"
@@ -36,6 +40,7 @@ export type Lesson = {
   rejectedTools?: { ask_check: number; pose_problem: number };
   stages?: string[];
   compliance?: LessonCompliance;
+  failure?: LessonFailure;
 };
 
 export function isPersona(value: unknown): value is Persona {
