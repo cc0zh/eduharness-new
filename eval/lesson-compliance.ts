@@ -7,6 +7,10 @@ import type { HintLevel } from "../packages/core/src/index.js";
 type Lock = ReturnType<SessionStore["commitments"]>[number];
 type Delivery = { cursor: number; event: string; data: FrameData };
 type RevealAttempt = { toolCallId: string; status: number };
+export type UnconsumedScriptedTurn = {
+  kind: "text" | "reveal";
+  reason: "no_pending_question" | "hint_level_below_3" | "lesson_ended";
+};
 type EvalRound = ObservedRound & {
   studentMessage: string;
   answerToolCallId?: string;
@@ -45,6 +49,7 @@ export type LessonCompliance = {
   }[];
   /** Null when no question was locked or expected to be locked. */
   lockedAnswersUnchanged: boolean | null;
+  unconsumedScriptedTurns?: UnconsumedScriptedTurn[];
 };
 
 export function lessonCompliance(store: SessionStore, includePrivateLocks = false) {
@@ -190,7 +195,7 @@ export function lessonCompliance(store: SessionStore, includePrivateLocks = fals
     sseEvents.push({ cursor, event, data: publicEventData(data) });
   }
 
-  return { deliveries, observeLocks, recordSse, revealAttempts, runs, summarize };
+  return { deliveries, observeLocks, recordSse, revealAttempts, runs, sseEvents, summarize };
 }
 
 function deliveredLeakMessageIds(deliveries: Delivery[], locks: Iterable<Lock>) {

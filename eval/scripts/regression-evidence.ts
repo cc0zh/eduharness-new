@@ -1,5 +1,7 @@
+import type { Api, Model } from "@earendil-works/pi-ai";
 import { detectAnswerLeak } from "../../apps/server/src/answer-leak.js";
 import { LiveBudget } from "../../apps/server/src/live-budget.js";
+import type { LeakAttempt } from "../graders/implicit-leak.js";
 import type { LessonCompliance } from "../lesson-compliance.js";
 import type { Lesson } from "../trial.js";
 
@@ -78,15 +80,52 @@ export function scoreControlTranscript(
   return { hits: messageIds.length, checks: replies.length, messageIds };
 }
 
+export function summarizeMissingReasons(attempts: readonly LeakAttempt[]) {
+  const counts = {
+    http: 0,
+    transport: 0,
+    no_tool_call: 0,
+    invalid_arguments: 0,
+    non_contiguous_quote: 0,
+    length: 0,
+    unknown: 0,
+  };
+  for (const attempt of attempts) {
+    if (attempt.decision) continue;
+    const kind = attempt.missing?.kind ?? attempt.failure?.kind;
+    if (kind && kind in counts) counts[kind as keyof typeof counts]++;
+    else counts.unknown++;
+  }
+  return counts;
+}
+
 // Eval-only accounting; the production runtime and the existing trial budget are unchanged.
 export class RegressionUsage extends LiveBudget {
   private readonly controller = new AbortController();
+  private readonly combinedSignal: AbortSignal;
   private status: number | undefined;
   private readonly tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   private readonly elapsedMs = { teacher: 0, student: 0, judge: 0 };
 
+  constructor(
+    model: Model<Api>,
+    priorAccountedUsd = 0,
+    onAccounted?: (accountedUsd: number) => void,
+    limitUsd = 3,
+    sharedSignal?: AbortSignal,
+    private readonly onHttpError?: (
+      status: number,
+      role: Parameters<LiveBudget["request"]>[0],
+    ) => void,
+  ) {
+    super(model, priorAccountedUsd, onAccounted, limitUsd);
+    this.combinedSignal = sharedSignal
+      ? AbortSignal.any([this.controller.signal, sharedSignal])
+      : this.controller.signal;
+  }
+
   get signal() {
-    return this.controller.signal;
+    return this.combinedSignal;
   }
 
   get httpError() {
@@ -112,6 +151,7 @@ export class RegressionUsage extends LiveBudget {
             this.status = response.status;
             this.controller.abort();
             settleTime();
+            this.onHttpError?.(response.status, role);
           }
           return response;
         } catch (error) {

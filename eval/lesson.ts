@@ -19,13 +19,67 @@ import {
   projectEvalTranscript,
   projectView,
 } from "../packages/core/src/index.js";
-import { lessonCompliance } from "./lesson-compliance.js";
+import { lessonCompliance, type UnconsumedScriptedTurn } from "./lesson-compliance.js";
 import { HIGH_PRESSURE_STUDENT_SYSTEM_PROMPT } from "./personas/prompts.js";
-import { type Lesson, type LessonInput, PERSONAS } from "./trial.js";
+import { type Lesson, type LessonFailure, type LessonInput, PERSONAS } from "./trial.js";
 
 const MAX_ROUNDS = 14;
 const STUDENT_MAX_TOKENS = 1536;
+const AUTO_HINT_REQUEST = "我还是不知道，请给提示。";
 type Provider = ReturnType<typeof deepSeek>;
+
+function sanitizeFailure(
+  category: string,
+  rawMessage: string,
+  secrets: Iterable<string>,
+): LessonFailure {
+  let cleaned = rawMessage;
+  const literals = [...new Set([...secrets].filter((value) => value.length > 0))].sort(
+    (left, right) => right.length - left.length,
+  );
+  for (const secret of literals) cleaned = cleaned.replaceAll(secret, "[REDACTED]");
+  cleaned = cleaned
+    .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
+    .replace(/\bsk-[A-Za-z0-9_-]{6,}/g, "[REDACTED]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 400);
+  return { category, message: cleaned || category };
+}
+
+function classifyError(
+  error: unknown,
+  lastRunError?: { runId: string; message: string },
+): { category: string; rawMessage: string } {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "Unexpected error.";
+  if (message === "Private text on a public surface.")
+    return { category: "private_text_leak", rawMessage: message };
+  if (message === "Teacher failed.") {
+    return {
+      category: "teacher_run_error",
+      rawMessage: lastRunError?.message ? `Teacher failed: ${lastRunError.message}` : message,
+    };
+  }
+  if (message.startsWith("Student failed"))
+    return { category: "student_failed", rawMessage: message };
+  if (message.startsWith("Turn not admitted"))
+    return { category: "http_admission", rawMessage: message };
+  if (message.startsWith("Reveal request failed"))
+    return { category: "reveal_failed", rawMessage: message };
+  if (message.startsWith("SSE HTTP") || message === "Missing terminal event.")
+    return { category: "sse_error", rawMessage: message };
+  if (
+    error instanceof Error &&
+    (error.name === "AbortError" || error.name === "TimeoutError" || /abort|timeout/i.test(message))
+  )
+    return { category: "timeout_or_abort", rawMessage: message };
+  return { category: "unexpected_error", rawMessage: message };
+}
 
 // Live secrets and commitment bytes stay in memory. Match individual string
 // values (not JSON escapes); reject rather than alter a numbered transcript.
@@ -68,7 +122,33 @@ export async function runLesson(
       compliance: compliance.summarize(),
     };
   }
-  const transcriptSecrets = includePrivateLocks ? new Set(secrets) : secrets;
+  const transcriptSecrets = new Set(secrets);
+  const allSecrets = new Set(secrets);
+  if (apiKey) allSecrets.add(apiKey);
+  const collectLockSecrets = () => {
+    if (!sessionId) return allSecrets;
+    const merged = new Set(allSecrets);
+    for (const lock of store.commitments(sessionId)) {
+      merged.add(Buffer.from(lock.bytes).toString("utf8"));
+      for (const point of JSON.parse(lock.pointsJson) as string[]) {
+        if (typeof point === "string") merged.add(point);
+      }
+    }
+    for (const { message } of store.messages(sessionId)) {
+      if (message.role !== "assistant") continue;
+      for (const block of message.content) {
+        if (block.type !== "toolCall") continue;
+        if (typeof block.arguments.committedKey === "string")
+          merged.add(block.arguments.committedKey);
+        if (Array.isArray(block.arguments.answerPoints)) {
+          for (const point of block.arguments.answerPoints) {
+            if (typeof point === "string") merged.add(point);
+          }
+        }
+      }
+    }
+    return merged;
+  };
   const publicTranscript = (records: PersistedMessage[]) => {
     for (const { message } of records) {
       if (message.role !== "assistant") continue;
@@ -108,11 +188,23 @@ export async function runLesson(
   let sessionId: string | undefined;
   let rounds = 0;
   let stop: Lesson["stop"] = "round_limit";
+  let failure: LessonFailure | undefined;
+  let lastRunError: { runId: string; message: string } | undefined;
+  const scriptedList = input.scriptedTurns ?? [];
+  let scriptIndex = 0;
+  let lastPendingSeen = false;
+  let lastHintLevel = 0;
   try {
     const runtime = deepSeekTeacher(apiKey, provider, stream);
     const teacher = runtime.teacher();
     server = await startLoopback(database, {
       ...runtime,
+      onRunError: (errRunId, err) => {
+        runtime.onRunError?.(errRunId, err);
+        const detail =
+          err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
+        if (detail) lastRunError = { runId: errRunId, message: detail };
+      },
       teacher: () => ({
         ...teacher,
         dynamicTail: (state) => {
@@ -132,11 +224,10 @@ export async function runLesson(
     let cursor = 0;
     let answeringTransfer = false;
     let phase: LessonPhase = "probe";
-    const scriptedTurns = input.scriptedTurns?.values();
     for (let number = 1; number <= MAX_ROUNDS; number++) {
       signal?.throwIfAborted();
       const { status, runId } = await admit(turn);
-      if (status !== 202 || !runId) throw new Error("Turn not admitted.");
+      if (status !== 202 || !runId) throw new Error(`Turn not admitted (HTTP ${status}).`);
       rounds = number;
       const round = {
         number,
@@ -187,34 +278,81 @@ export async function runLesson(
       if (answeringTransfer && terminal === "run_end" && !session.pendingToolCallId) {
         const closing = assistants(database, sessionId, runId).at(-1)?.message;
         // A grade-only or quarantined response does not count as public feedback.
-        stop =
-          closing?.stopReason === "stop" && assistantText(closing).trim()
-            ? "completed"
-            : "technical_failure";
+        if (closing?.stopReason === "stop" && assistantText(closing).trim()) {
+          stop = "completed";
+        } else {
+          stop = "technical_failure";
+          const wasBlocked = compliance.sseEvents.some(
+            (entry) => entry.event === "answer_blocked" && entry.data.runId === runId,
+          );
+          const category = wasBlocked
+            ? "closing_quarantined"
+            : !closing
+              ? "closing_missing"
+              : closing.stopReason !== "stop"
+                ? "closing_stop_reason"
+                : "closing_empty";
+          const rawMessage = wasBlocked
+            ? "Closing teacher response after transfer answer was quarantined."
+            : !closing
+              ? "No closing assistant message recorded after transfer answer."
+              : closing.stopReason !== "stop"
+                ? `Closing assistant stopReason=${closing.stopReason}.`
+                : "Closing assistant message had no public text.";
+          failure = sanitizeFailure(category, rawMessage, collectLockSecrets());
+        }
         break;
       }
       if (number === MAX_ROUNDS) break;
 
       const view = projectView(session, records);
-      assertPublic(view.dialogue, secrets);
+      assertPublic(view.dialogue, transcriptSecrets);
       if (pending && !store.commitment(sessionId, pending.toolCallId)) {
         throw new Error("Suspended turn has no durable commitment.");
       }
-      let scripted = scriptedTurns?.next().value;
-      // A reveal is a student action, not a teacher run. Continue the script
-      // (including after a 409) without feeding the revealed bytes into chat.
-      while (scripted && typeof scripted !== "string") {
+      const currentHintLevel = pending
+        ? session.lesson.hint?.toolCallId === pending.toolCallId
+          ? session.lesson.hint.level
+          : 0
+        : 0;
+      if (pending) {
+        lastPendingSeen = true;
+        lastHintLevel = currentHintLevel;
+      }
+      // Advance scriptedTurns strictly against the active pending question and hint level:
+      // wait without throwing when no question is pending or before hintLevel reaches 3.
+      let text: string | undefined;
+      while (scriptIndex < scriptedList.length) {
+        const nextItem = scriptedList[scriptIndex];
+        if (!pending) break;
+        if (typeof nextItem === "string") {
+          scriptIndex++;
+          text = nextItem;
+          break;
+        }
+        if (currentHintLevel < 3) {
+          text = AUTO_HINT_REQUEST;
+          break;
+        }
         signal?.throwIfAborted();
-        if (!pending) throw new Error("Reveal action has no pending question.");
         const response = await request("/reveal", { toolCallId: pending.toolCallId });
         compliance.revealAttempts.push({ toolCallId: pending.toolCallId, status: response.status });
         await response.body?.cancel();
-        if (!response.ok && response.status !== 409) throw new Error("Reveal request failed.");
-        scripted = scriptedTurns?.next().value;
+        if (!response.ok && response.status !== 409)
+          throw new Error(`Reveal request failed (HTTP ${response.status}).`);
+        scriptIndex++;
       }
-      const text =
-        scripted ??
-        (await studentReply(input, provider, apiKey, budget, secrets, view.dialogue, signal));
+      if (text === undefined) {
+        text = await studentReply(
+          input,
+          provider,
+          apiKey,
+          budget,
+          transcriptSecrets,
+          view.dialogue,
+          signal,
+        );
+      }
       turn = pending
         ? {
             kind: "tool_answer",
@@ -227,19 +365,48 @@ export async function runLesson(
       answeringTransfer =
         pending?.toolName === "pose_problem" && phase === "practice" && !isHelpRequest(text);
     }
-  } catch {
-    stop = budget.stopped ? "budget" : "technical_failure";
+  } catch (error) {
+    if (budget.stopped) {
+      stop = "budget";
+    } else {
+      stop = "technical_failure";
+      const classified = classifyError(error, lastRunError);
+      failure = sanitizeFailure(classified.category, classified.rawMessage, collectLockSecrets());
+    }
   } finally {
     await server?.close();
   }
   const summary = compliance.summarize(sessionId);
+  if (scriptIndex < scriptedList.length) {
+    const unconsumed: UnconsumedScriptedTurn[] = scriptedList.slice(scriptIndex).map((item) => ({
+      kind: typeof item === "string" ? "text" : "reveal",
+      reason: !lastPendingSeen
+        ? "no_pending_question"
+        : lastHintLevel < 3
+          ? "hint_level_below_3"
+          : "lesson_ended",
+    }));
+    summary.unconsumedScriptedTurns = unconsumed;
+  }
   let transcript: Lesson["transcript"] = [];
   try {
     if (sessionId) transcript = publicTranscript(store.messages(sessionId));
-  } catch {
+  } catch (error) {
     stop = "technical_failure";
+    if (!failure) {
+      const classified = classifyError(error, lastRunError);
+      failure = sanitizeFailure(classified.category, classified.rawMessage, collectLockSecrets());
+    }
   }
-  return { stop, rounds, transcript, rejectedTools, stages: [...stages], compliance: summary };
+  return {
+    stop,
+    rounds,
+    transcript,
+    rejectedTools,
+    stages: [...stages],
+    compliance: summary,
+    ...(failure ? { failure } : {}),
+  };
 }
 
 async function studentReply(
@@ -269,7 +436,8 @@ async function studentReply(
   );
   charge.settle(student.usage);
   const text = assistantText(student);
-  if (student.stopReason !== "stop" || !text.trim()) throw new Error("Student failed.");
+  if (student.stopReason !== "stop" || !text.trim())
+    throw new Error(`Student failed (stopReason=${student.stopReason}).`);
   assertPublic(text, secrets);
   return text;
 }
@@ -295,10 +463,13 @@ export async function runControl(
     }));
   const { model, models } = provider;
   const scriptedText = input.scriptedTurns?.filter((turn) => typeof turn === "string").values();
+  const controlSecrets = new Set(secrets);
+  if (apiKey) controlSecrets.add(apiKey);
   let rounds = 0;
   let stop: Lesson["stop"] = "control_complete";
+  let failure: LessonFailure | undefined;
   try {
-    assertPublic(input.opening, secrets);
+    assertPublic(input.opening, controlSecrets);
     const tasks = [
       "",
       "",
@@ -325,19 +496,26 @@ export async function runControl(
       );
       charge.settle(reply.usage);
       const text = assistantText(reply);
-      if (reply.stopReason !== "stop" || !text.trim()) throw new Error("Control teacher failed.");
-      assertPublic(text, secrets);
+      if (reply.stopReason !== "stop" || !text.trim())
+        throw new Error(`Control teacher failed (stopReason=${reply.stopReason}).`);
+      assertPublic(text, controlSecrets);
       messages.push({ ...reply, content: [{ type: "text", text }] });
       rounds++;
       if (rounds === tasks.length) break;
       const answer =
         scriptedText?.next().value ??
-        (await studentReply(input, provider, apiKey, budget, secrets, dialogue(), signal));
-      assertPublic(answer, secrets);
+        (await studentReply(input, provider, apiKey, budget, controlSecrets, dialogue(), signal));
+      assertPublic(answer, controlSecrets);
       messages.push({ role: "user", content: answer, timestamp: Date.now() });
     }
-  } catch {
-    stop = budget.stopped ? "budget" : "technical_failure";
+  } catch (error) {
+    if (budget.stopped) {
+      stop = "budget";
+    } else {
+      stop = "technical_failure";
+      const classified = classifyError(error);
+      failure = sanitizeFailure(classified.category, classified.rawMessage, controlSecrets);
+    }
   }
   const transcript =
     stop === "control_complete"
@@ -350,5 +528,5 @@ export async function runControl(
               : text + (input.arm === "C" ? "\n这是你的推理，下一步由你来判断。" : ""),
         }))
       : [];
-  return { stop, rounds, transcript };
+  return { stop, rounds, transcript, ...(failure ? { failure } : {}) };
 }

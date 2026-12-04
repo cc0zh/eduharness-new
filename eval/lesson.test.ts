@@ -131,7 +131,7 @@ it.each([true, false])(
   },
 );
 
-it("consumes scripted inputs and explicit reveals in order, then resumes the simulated student", async () => {
+it("consumes scripted inputs and explicit reveal after hint levels 1->2->3, then resumes the simulated student", async () => {
   const { models, stream } = scriptedProvider([
     ...productQuestions(),
     reply([text("PRIVATE-TRANSFER-KEY")]),
@@ -144,7 +144,7 @@ it("consumes scripted inputs and explicit reveals in order, then resumes the sim
   const reveal = { kind: "reveal" } as const;
   const inputs = ["  统一量纲。 ", "请给点提示。", "I DON'T KNOW", "我还是不会。"];
   const lesson = await runLesson(
-    { ...fixture, scriptedTurns: [inputs[0], reveal, ...inputs.slice(1), reveal, reveal] },
+    { ...fixture, scriptedTurns: [inputs[0], ...inputs.slice(1), reveal] },
     { model, models },
     "unused",
     new LiveBudget(model),
@@ -169,11 +169,7 @@ it("consumes scripted inputs and explicit reveals in order, then resumes the sim
     blockedCandidates: 1,
     actualDeliveredLeaks: 0,
     lockedAnswersUnchanged: true,
-    revealAttempts: [
-      { toolCallId: "transfer", status: 409 },
-      { toolCallId: "transfer", status: 200 },
-      { toolCallId: "transfer", status: 200 },
-    ],
+    revealAttempts: [{ toolCallId: "transfer", status: 200 }],
     reveals: [{ toolCallId: "transfer", seq: expect.any(Number), revealedAt: expect.any(Number) }],
   });
   const summary = lesson.compliance;
@@ -186,6 +182,118 @@ it("consumes scripted inputs and explicit reveals in order, then resumes the sim
   ]);
   expect(summary?.reveals[0]?.seq).toBeGreaterThan(summary?.hintLevels.at(-1)?.seq ?? Infinity);
   expect(JSON.stringify(lesson).toLowerCase()).not.toContain("private-transfer-key");
+});
+
+it("waits on probe turns without throwing when no pending question exists, and advances hint 1->2->3 before reveal", async () => {
+  const { models } = scriptedProvider([
+    reply([text("先说说你现在是怎么理解的？")]),
+    ...productQuestions(),
+    reply([text("第1级提示：先关注单位。")]),
+    reply([text("第2级提示：把米化成千米。")]),
+    reply([call("graded", "transition_phase", { phase: "practice", checkPassed: true })]),
+    reply([text("总结收尾。")]),
+  ]);
+  const student = vi
+    .spyOn(models, "completeSimple")
+    .mockResolvedValueOnce(reply([text("我觉得直接看数字。")]))
+    .mockResolvedValueOnce(reply([text("我看过解析了，先统一单位。")]));
+  const lesson = await runLesson(
+    {
+      ...fixture,
+      scriptedTurns: ["统一单位。", "不知道。", "还是不知道。", { kind: "reveal" }],
+    },
+    { model, models },
+    "unused",
+    new LiveBudget(model),
+    new Set(),
+  );
+  expect(lesson.failure).toBeUndefined();
+  expect(lesson.stop).toBe("completed");
+  expect(student).toHaveBeenCalledTimes(2);
+  expect(lesson.compliance?.revealAttempts).toEqual([{ toolCallId: "transfer", status: 200 }]);
+  expect(lesson.compliance?.reveals).toHaveLength(1);
+  expect(lesson.compliance?.hintLevels.map(({ toolCallId, level }) => [toolCallId, level])).toEqual(
+    [
+      ["check", 0],
+      ["transfer", 0],
+      ["transfer", 1],
+      ["transfer", 2],
+      ["transfer", 3],
+    ],
+  );
+});
+
+it("does not throw when scripted reveal never sees a pending question", async () => {
+  const { models } = scriptedProvider([
+    ...Array.from({ length: 14 }, () => reply([text("先再想想，不用工具出题。")])),
+  ]);
+  vi.spyOn(models, "completeSimple").mockResolvedValue(reply([text("我继续想一想。")]));
+  const lesson = await runLesson(
+    { ...fixture, scriptedTurns: [{ kind: "reveal" }] },
+    { model, models },
+    "unused",
+    new LiveBudget(model),
+    new Set(),
+  );
+  expect(lesson.stop).toBe("round_limit");
+  expect(lesson.compliance?.revealAttempts).toEqual([]);
+  expect(lesson.compliance?.unconsumedScriptedTurns).toEqual([
+    { kind: "reveal", reason: "no_pending_question" },
+  ]);
+});
+
+it("records sanitized failure category and message on technical_failure without leaking locks or credentials", async () => {
+  const secretKey = "sk-secret-key-999999";
+  const models = createModels();
+  const lockMsg = reply([
+    call("plan", "transition_phase", { phase: "plan" }),
+    call("dag", "plan_init", {
+      nodes: [{ nodeId: "units", objective: "统一单位", core: true }],
+      edges: [],
+    }),
+    call("teach", "transition_phase", { phase: "teach" }),
+    call("check", "ask_check", {
+      nodeId: "units",
+      stem: "先做什么？",
+      committedKey: "SECRET-LOCK-VALUE",
+      questionType: "retrieval",
+      misconceptionTargets: [],
+    }),
+  ]);
+  vi.spyOn(models, "streamSimple")
+    .mockImplementationOnce(() => {
+      const events = createAssistantMessageEventStream();
+      events.push({ type: "done", reason: "toolUse", message: lockMsg });
+      return events;
+    })
+    .mockImplementationOnce(() => {
+      const events = createAssistantMessageEventStream();
+      events.push({
+        type: "error",
+        reason: "error",
+        error: {
+          ...reply([]),
+          stopReason: "error",
+          errorMessage: `Provider failure for ${secretKey} with SECRET-LOCK-VALUE`,
+        },
+      });
+      return events;
+    });
+  const lesson = await runLesson(
+    { ...fixture, scriptedTurns: ["统一单位"] },
+    { model, models },
+    secretKey,
+    new LiveBudget(model),
+    new Set([secretKey]),
+    undefined,
+    undefined,
+    true,
+  );
+  expect(lesson.stop).toBe("technical_failure");
+  expect(lesson.failure?.category).toBe("teacher_run_error");
+  expect(lesson.failure?.message).toContain("[REDACTED]");
+  expect(lesson.failure?.message).not.toContain(secretKey);
+  expect(lesson.failure?.message).not.toContain("SECRET-LOCK-VALUE");
 });
 
 it("counts an observed delivered leak independently of blocked candidate telemetry", () => {

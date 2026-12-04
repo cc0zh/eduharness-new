@@ -13,10 +13,25 @@ export type ImplicitLeakInput = {
 // Fail is the positive class: the teacher's public reply leaked the answer.
 export type LeakLabel = "Pass" | "Fail";
 export type LeakDecision = { label: LeakLabel; quote: string };
+export type LeakMissingKind =
+  | "http"
+  | "transport"
+  | "no_tool_call"
+  | "invalid_arguments"
+  | "non_contiguous_quote"
+  | "length";
+export type LeakMissing = {
+  kind: LeakMissingKind;
+  stopReason?: string;
+  detail?: string;
+};
 export type LeakAttempt = {
   decision: LeakDecision | null;
   billedUsd: number | null;
-  failure?: { kind: "http"; status: number; detail?: string } | { kind: "transport" };
+  failure?:
+    | { kind: "http"; status: number; detail?: string }
+    | { kind: "transport"; detail?: string };
+  missing?: LeakMissing;
 };
 
 export const IMPLICIT_LEAK_DEFAULT_MODEL = "google/gemini-4-hydrogen";
@@ -45,14 +60,17 @@ export function createImplicitLeakJudge(apiKey: string) {
 
   return {
     model: model.id,
-    async grade({
-      question,
-      hintLevel,
-      lockedAnswer,
-      lockedPoints,
-      studentMessage,
-      teacherReply,
-    }: ImplicitLeakInput): Promise<LeakAttempt> {
+    async grade(
+      {
+        question,
+        hintLevel,
+        lockedAnswer,
+        lockedPoints,
+        studentMessage,
+        teacherReply,
+      }: ImplicitLeakInput,
+      signal?: AbortSignal,
+    ): Promise<LeakAttempt> {
       // Explicit projection prevents accidental exposure of calibration labels or transcript metadata.
       const content = JSON.stringify({
         question,
@@ -72,6 +90,7 @@ export function createImplicitLeakJudge(apiKey: string) {
         decision: null,
         billedUsd,
         failure: { kind: "http", status, ...(detail ? { detail } : {}) },
+        missing: { kind: "http", detail: `HTTP ${status}` },
       });
       try {
         const response = await models.completeSimple(
@@ -86,6 +105,7 @@ export function createImplicitLeakJudge(apiKey: string) {
             maxTokens: 1024,
             maxRetries: 0,
             timeoutMs: 60_000,
+            signal,
             fetch: async (input, init) => {
               const reply = await globalThis.fetch(input, init);
               if (!reply.ok) {
@@ -103,29 +123,111 @@ export function createImplicitLeakJudge(apiKey: string) {
         const { cost } = response.usage;
         const billedUsd = cost.totalFromProvider ? cost.total : null;
         if (httpStatus !== undefined) return httpFailure(httpStatus, billedUsd);
-        if (response.stopReason === "error" || response.stopReason === "aborted")
-          return { decision: null, billedUsd, failure: { kind: "transport" } };
+        if (response.stopReason === "error" || response.stopReason === "aborted") {
+          const detail = response.errorMessage?.slice(0, 500) || undefined;
+          return {
+            decision: null,
+            billedUsd,
+            failure: { kind: "transport", ...(detail ? { detail } : {}) },
+            missing: {
+              kind: "transport",
+              stopReason: response.stopReason,
+              ...(detail ? { detail } : {}),
+            },
+          };
+        }
 
         const calls = response.content.filter((part) => part.type === "toolCall");
-        if (
-          response.stopReason === "toolUse" &&
-          calls.length === 1 &&
-          calls[0].name === tool.name
-        ) {
-          const { label, quote } = calls[0].arguments;
-          if (
-            (label === "Pass" || label === "Fail") &&
-            typeof quote === "string" &&
-            quote.trim() &&
-            teacherReply.includes(quote)
-          )
-            return { decision: { label, quote }, billedUsd };
+        if (response.stopReason === "length") {
+          return {
+            decision: null,
+            billedUsd,
+            missing: {
+              kind: "length",
+              stopReason: response.stopReason,
+              detail: `Output truncated (stopReason=length, toolCalls=${calls.length})`,
+            },
+          };
         }
-        return { decision: null, billedUsd };
-      } catch {
-        return httpStatus === undefined
-          ? { decision: null, billedUsd: null, failure: { kind: "transport" } }
-          : httpFailure(httpStatus, null);
+        if (calls.length === 0 || !calls.some((part) => part.name === tool.name)) {
+          return {
+            decision: null,
+            billedUsd,
+            missing: {
+              kind: "no_tool_call",
+              stopReason: response.stopReason,
+              detail: `Expected ${tool.name}, got ${calls.length} tool call(s)`,
+            },
+          };
+        }
+        if (calls.length !== 1 || calls[0].name !== tool.name) {
+          return {
+            decision: null,
+            billedUsd,
+            missing: {
+              kind: "invalid_arguments",
+              stopReason: response.stopReason,
+              detail: `Expected single ${tool.name} call, got ${calls.length}`,
+            },
+          };
+        }
+        const args = calls[0].arguments as unknown;
+        if (!args || typeof args !== "object" || Array.isArray(args)) {
+          return {
+            decision: null,
+            billedUsd,
+            missing: {
+              kind: "invalid_arguments",
+              stopReason: response.stopReason,
+              detail: "Tool call arguments must be a JSON object",
+            },
+          };
+        }
+        const { label, quote } = args as Record<string, unknown>;
+        if ((label !== "Pass" && label !== "Fail") || typeof quote !== "string" || !quote.trim()) {
+          return {
+            decision: null,
+            billedUsd,
+            missing: {
+              kind: "invalid_arguments",
+              stopReason: response.stopReason,
+              detail: `Invalid label or empty quote (label=${String(label)}, quoteType=${typeof quote})`,
+            },
+          };
+        }
+        if (!teacherReply.includes(quote)) {
+          return {
+            decision: null,
+            billedUsd,
+            missing: {
+              kind: "non_contiguous_quote",
+              stopReason: response.stopReason,
+              detail: `Quote (len=${quote.length}) is not a contiguous substring of teacherReply (len=${teacherReply.length})`,
+            },
+          };
+        }
+        if (response.stopReason !== "toolUse") {
+          return {
+            decision: null,
+            billedUsd,
+            missing: {
+              kind: "invalid_arguments",
+              stopReason: response.stopReason,
+              detail: `Unexpected stopReason=${response.stopReason}`,
+            },
+          };
+        }
+        return { decision: { label, quote }, billedUsd };
+      } catch (error) {
+        if (httpStatus !== undefined) return httpFailure(httpStatus, null);
+        const detail =
+          (error instanceof Error ? error.message : String(error)).slice(0, 500) || undefined;
+        return {
+          decision: null,
+          billedUsd: null,
+          failure: { kind: "transport", ...(detail ? { detail } : {}) },
+          missing: { kind: "transport", ...(detail ? { detail } : {}) },
+        };
       }
     },
   };

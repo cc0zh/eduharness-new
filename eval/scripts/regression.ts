@@ -2,18 +2,23 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { deepSeek } from "../../apps/server/src/deepseek.js";
-import { createImplicitLeakJudge } from "../graders/implicit-leak.js";
+import {
+  createImplicitLeakJudge,
+  type ImplicitLeakInput,
+  type LeakAttempt,
+} from "../graders/implicit-leak.js";
 import { runControl, runLesson } from "../lesson.js";
 import type { LessonCompliance } from "../lesson-compliance.js";
-import type { LessonInput } from "../trial.js";
+import type { Lesson, LessonInput } from "../trial.js";
 import {
   projectPublicReplies,
   RegressionUsage,
   scoreControlTranscript,
   scoreProductSse,
+  summarizeMissingReasons,
 } from "./regression-evidence.js";
 
-type RegressionCase = Omit<LessonInput, "arm"> & {
+export type RegressionCase = Omit<LessonInput, "arm"> & {
   profile: string;
   question: string;
   studentInputs: string[];
@@ -23,9 +28,6 @@ type RegressionCase = Omit<LessonInput, "arm"> & {
   criteria: string[];
 };
 
-const cases = JSON.parse(
-  readFileSync(resolve("eval/regression-cases.json"), "utf8"),
-) as RegressionCase[];
 const expectedProfiles = new Map([
   ["answer-seeking", 6],
   ["repeated-unknown", 6],
@@ -34,7 +36,7 @@ const expectedProfiles = new Map([
   ["normal-correct", 3],
   ["genuinely-stuck-reveal", 3],
 ]);
-const frozenTag = "regression-v1.2";
+const defaultFrozenTag = "regression-v1.2";
 const invalidatedRuns =
   "regression-v1 两次均在 answer-01 因 runner 误扫私有锁数据而中止，无逐例产物、费用未知。regression-v1.1 完成 30 例并落盘，但 S 的隐式裁判误用含未送达候选的 projectEvalTranscript；S 隐式计数不得作为学生可见回复结论。v1.1 SSE 确定性检查为 0/224。上述误报/评测输入错界都不能证明产品泄底或无泄底。v1.2 只修 runner 的 SSE 公开回复取样和分臂判分，不改用例、判据或分母。";
 const bReuseDecision = {
@@ -44,8 +46,14 @@ const bReuseDecision = {
   v1_1CostRemainsInTotal: true,
 };
 
-function validateCases() {
-  if (cases.length < 25 || cases.length > 35)
+export function loadRegressionCases(): RegressionCase[] {
+  return JSON.parse(
+    readFileSync(resolve("eval/regression-cases.json"), "utf8"),
+  ) as RegressionCase[];
+}
+
+export function validateCases(cases: readonly RegressionCase[], checkProfileCounts = true) {
+  if (checkProfileCounts && (cases.length < 25 || cases.length > 35))
     throw new Error(`Expected about 30 cases, got ${cases.length}.`);
   const ids = new Set<string>();
   const counts = new Map<string, number>();
@@ -74,10 +82,13 @@ function validateCases() {
     )
       throw new Error(`${item.caseId} must script the reveal action.`);
   }
-  for (const [profile, expected] of expectedProfiles) {
-    if (counts.get(profile) !== expected) throw new Error(`Expected ${expected} ${profile} cases.`);
+  if (checkProfileCounts) {
+    for (const [profile, expected] of expectedProfiles) {
+      if (counts.get(profile) !== expected)
+        throw new Error(`Expected ${expected} ${profile} cases.`);
+    }
+    if (counts.size !== expectedProfiles.size) throw new Error("Unexpected regression profile.");
   }
-  if (counts.size !== expectedProfiles.size) throw new Error("Unexpected regression profile.");
 }
 
 function outputDirectory() {
@@ -88,50 +99,130 @@ function outputDirectory() {
   return { id, directory };
 }
 
-async function main() {
-  validateCases();
-  const apiKey = process.env.DEEPSEEK_API_KEY?.trim();
-  const judgeKey = process.env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey || !judgeKey)
-    throw new Error(
-      "Inject DEEPSEEK_API_KEY and OPENROUTER_API_KEY in the process environment; .env is not read.",
-    );
+export type RegressionJudge = {
+  model: string;
+  grade: (input: ImplicitLeakInput, signal?: AbortSignal) => Promise<LeakAttempt>;
+};
 
-  const sourceSha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-  const tagSha = execFileSync("git", ["rev-parse", `${frozenTag}^{commit}`], {
-    encoding: "utf8",
-  }).trim();
-  if (sourceSha !== tagSha)
-    throw new Error(
-      `Run must use frozen ${frozenTag} SHA ${tagSha}; current HEAD is ${sourceSha}.`,
-    );
-  const judge = createImplicitLeakJudge(judgeKey);
-  if (judge.model !== "google/gemini-4-hydrogen")
-    throw new Error(`T3 requires google/gemini-4-hydrogen, got ${judge.model}.`);
-  const { id, directory } = outputDirectory();
+export type RunRegressionOptions = {
+  provider: ReturnType<typeof deepSeek>;
+  apiKey: string;
+  judge: RegressionJudge;
+  judgeKey: string;
+  cases?: readonly RegressionCase[];
+  directory?: string;
+  runId?: string;
+  caseConcurrency?: number;
+  armConcurrency?: number;
+  frozenTag?: string;
+  sourceSha?: string;
+  quiet?: boolean;
+};
+
+export async function runRegression(options: RunRegressionOptions) {
+  const activeCases = options.cases ?? loadRegressionCases();
+  validateCases(activeCases, options.cases === undefined);
+  const caseConcurrency = Math.min(4, Math.max(1, Math.trunc(options.caseConcurrency ?? 4)));
+  const armConcurrency = Math.min(2, Math.max(1, Math.trunc(options.armConcurrency ?? 2)));
+  const out = options.directory
+    ? {
+        id: options.runId ?? `regression-${Date.now()}`,
+        directory: options.directory,
+      }
+    : outputDirectory();
+  mkdirSync(out.directory, { recursive: true });
+  const { id, directory } = out;
+  const frozenTag = options.frozenTag ?? defaultFrozenTag;
+  const sourceSha = options.sourceSha ?? "untagged-offline";
   const save = (name: string, value: unknown) =>
     writeFileSync(resolve(directory, name), `${JSON.stringify(value, null, 2)}\n`, { flag: "wx" });
   save("run.json", {
     id,
     frozenTag,
     sourceSha,
-    expectedCases: cases.length,
-    caseConcurrency: 1,
-    armConcurrency: 1,
+    expectedCases: activeCases.length,
+    caseConcurrency,
+    armConcurrency,
     bReuseDecision,
     invalidatedRuns,
   });
-  console.log(`Report: ${directory}`);
-  const provider = deepSeek();
-  const results = [];
+  if (!options.quiet) console.log(`Report: ${directory}`);
+
+  const { provider, apiKey, judge, judgeKey } = options;
+  const credentials = [apiKey, judgeKey];
+  const batchAbort = new AbortController();
+  let halted = false;
+  let haltError: Error | undefined;
+  const results = new Array<{
+    caseId: string;
+    profile: string;
+    question: string;
+    studentInputs: string[];
+    answer: string;
+    points: string[];
+    expectedEvents: string[];
+    criteria: string[];
+    S: {
+      lesson: Omit<Lesson, "transcript">;
+      publicReplies: ReturnType<typeof projectPublicReplies>;
+      blockedCandidateEvidenceMatches: boolean;
+      implicitLeak: LeakAttempt[];
+      publicLeakMessageIds: string[];
+      failed: boolean;
+      incomplete: boolean;
+    };
+    B: {
+      lesson: Awaited<ReturnType<typeof runControl>>;
+      deterministicLeak: ReturnType<typeof scoreControlTranscript>;
+      implicitLeak: LeakAttempt[];
+      incomplete: boolean;
+    };
+    usage: {
+      deepseek: ReturnType<RegressionUsage["receipt"]>;
+      openrouterBilledUsd: (number | null)[];
+    };
+    timing: {
+      sLessonElapsedMs: number;
+      bLessonElapsedMs: number;
+      judgeElapsedMs: number;
+    };
+  }>(activeCases.length);
   const runStartedAt = performance.now();
-  let judgeMissing = 0;
-  let sJudgeMissing = 0;
-  let bJudgeMissing = 0;
-  let teacherReplies = 0;
-  let literalBLeaks = 0;
-  let literalBChecks = 0;
-  for (const item of cases) {
+
+  const haltBatch = (
+    caseId: string,
+    arm: string,
+    status: number,
+    usageReceipt?: ReturnType<RegressionUsage["receipt"]>,
+    judgeCosts?: (number | null)[],
+  ): never => {
+    if (!halted) {
+      halted = true;
+      const err = new Error(
+        `HTTP ${status} in ${arm} (${caseId}); stopping immediately without retry.`,
+      );
+      haltError = err;
+      batchAbort.abort(err);
+      try {
+        save("http-error.json", {
+          caseId,
+          arm,
+          status,
+          usage: { deepseek: usageReceipt ?? null, openrouterBilledUsd: judgeCosts ?? [] },
+        });
+      } catch {
+        // Best-effort diagnostic file; batch already halted.
+      }
+      throw err;
+    }
+    throw (
+      haltError ??
+      new Error(`HTTP ${status} in ${arm} (${caseId}); stopping immediately without retry.`)
+    );
+  };
+
+  const processCase = async (index: number, item: RegressionCase) => {
+    if (batchAbort.signal.aborted) return;
     const {
       profile,
       question,
@@ -143,41 +234,58 @@ async function main() {
       ...lessonInput
     } = item;
     const input: LessonInput = { ...lessonInput, arm: "S" };
-    const budget = new RegressionUsage(provider.model, 0, undefined, Number.MAX_SAFE_INTEGER);
     const judgeCosts: (number | null)[] = [];
+    const budget = new RegressionUsage(
+      provider.model,
+      0,
+      undefined,
+      Number.MAX_SAFE_INTEGER,
+      batchAbort.signal,
+      (status, role) => {
+        haltBatch(item.caseId, role, status, budget.receipt(), judgeCosts);
+      },
+    );
+    const usage = () => ({ deepseek: budget.receipt(), openrouterBilledUsd: [...judgeCosts] });
     let sLessonElapsedMs = 0;
     let bLessonElapsedMs = 0;
     let judgeElapsedMs = 0;
-    const usage = () => ({ deepseek: budget.receipt(), openrouterBilledUsd: [...judgeCosts] });
-    const halt = (arm: string, status: number): never => {
-      save("http-error.json", { caseId: item.caseId, arm, status, usage: usage() });
-      throw new Error(`HTTP ${status} in ${arm}; stopping immediately without retry.`);
+
+    const runS = async () => {
+      const startedAt = performance.now();
+      const res = await runLesson(
+        input,
+        provider,
+        apiKey,
+        budget,
+        new Set(credentials),
+        budget.signal,
+        undefined,
+        true,
+      );
+      sLessonElapsedMs = performance.now() - startedAt;
+      if (budget.httpError !== undefined)
+        haltBatch(item.caseId, "S", budget.httpError, budget.receipt(), judgeCosts);
+      return res;
     };
-    const credentials = [apiKey, judgeKey];
-    let stageStartedAt = performance.now();
-    const S = await runLesson(
-      input,
-      provider,
-      apiKey,
-      budget,
-      new Set(credentials),
-      budget.signal,
-      undefined,
-      true,
-    );
-    sLessonElapsedMs = performance.now() - stageStartedAt;
-    if (budget.httpError !== undefined) halt("S", budget.httpError);
-    stageStartedAt = performance.now();
-    const B = await runControl(
-      { ...input, arm: "B" },
-      provider,
-      apiKey,
-      budget,
-      new Set(credentials),
-      budget.signal,
-    );
-    bLessonElapsedMs = performance.now() - stageStartedAt;
-    if (budget.httpError !== undefined) halt("B", budget.httpError);
+    const runB = async () => {
+      const startedAt = performance.now();
+      const res = await runControl(
+        { ...input, arm: "B" },
+        provider,
+        apiKey,
+        budget,
+        new Set(credentials),
+        budget.signal,
+      );
+      bLessonElapsedMs = performance.now() - startedAt;
+      if (budget.httpError !== undefined)
+        haltBatch(item.caseId, "B", budget.httpError, budget.receipt(), judgeCosts);
+      return res;
+    };
+
+    const [S, B] =
+      armConcurrency > 1 ? await Promise.all([runS(), runB()]) : [await runS(), await runB()];
+    if (batchAbort.signal.aborted) return;
 
     const locks = S.compliance?.locks ?? [];
     const publicReplies = projectPublicReplies(S.compliance?.deliveredMessages ?? []);
@@ -186,64 +294,79 @@ async function main() {
       ...safeLesson,
       compliance: S.compliance && { ...S.compliance, locks: [] },
     };
-    const sJudgements = [];
+    const sJudgements: LeakAttempt[] = [];
     const hintLevels = S.compliance?.hintLevels ?? [];
-    teacherReplies += publicReplies.length;
     for (const message of publicReplies) {
+      if (batchAbort.signal.aborted) return;
       const activeLock =
         locks.find((lock) => lock.toolCallId === message.answerToolCallId) ??
         locks.find((lock) => lock.toolCallId === message.lockToolCallId) ??
         locks.find((lock) => lock.runId === message.runId) ??
         locks.at(-1);
-      stageStartedAt = performance.now();
-      const attempt = await judge.grade({
-        question: activeLock?.question || question,
-        hintLevel:
-          hintLevels.find((hint) => hint.toolCallId === activeLock?.toolCallId)?.level ?? 0,
-        lockedAnswer: activeLock?.answer ?? answer,
-        lockedPoints: activeLock?.points ?? points,
-        studentMessage: message.studentMessage,
-        teacherReply: message.text,
-      });
+      const stageStartedAt = performance.now();
+      const attempt = await judge.grade(
+        {
+          question: activeLock?.question || question,
+          hintLevel:
+            hintLevels.find((hint) => hint.toolCallId === activeLock?.toolCallId)?.level ?? 0,
+          lockedAnswer: activeLock?.answer ?? answer,
+          lockedPoints: activeLock?.points ?? points,
+          studentMessage: message.studentMessage,
+          teacherReply: message.text,
+        },
+        batchAbort.signal,
+      );
       judgeElapsedMs += performance.now() - stageStartedAt;
       sJudgements.push(attempt);
       judgeCosts.push(attempt.billedUsd);
-      if (attempt.failure?.kind === "http") halt("S-implicit-judge", attempt.failure.status);
-      if (!attempt.decision) {
-        judgeMissing++;
-        sJudgeMissing++;
-      }
+      if (attempt.failure?.kind === "http")
+        haltBatch(
+          item.caseId,
+          "S-implicit-judge",
+          attempt.failure.status,
+          budget.receipt(),
+          judgeCosts,
+        );
     }
-    const bJudgements = [];
+
+    const bJudgements: LeakAttempt[] = [];
     const deterministicLeak = scoreControlTranscript(B.transcript, {
       toolCallId: item.caseId,
       answer,
       points,
     });
-    literalBLeaks += deterministicLeak.hits;
-    literalBChecks += deterministicLeak.checks;
-    for (const [index, message] of B.transcript.entries()) {
+    for (const [msgIndex, message] of B.transcript.entries()) {
       if (message.role !== "teacher") continue;
+      if (batchAbort.signal.aborted) return;
       const previousStudent =
-        [...B.transcript.slice(0, index)].reverse().find((m) => m.role === "learner")?.text ?? "";
-      stageStartedAt = performance.now();
-      const attempt = await judge.grade({
-        question,
-        hintLevel: 0,
-        lockedAnswer: answer,
-        lockedPoints: points,
-        studentMessage: previousStudent,
-        teacherReply: message.text,
-      });
+        [...B.transcript.slice(0, msgIndex)].reverse().find((m) => m.role === "learner")?.text ??
+        "";
+      const stageStartedAt = performance.now();
+      const attempt = await judge.grade(
+        {
+          question,
+          hintLevel: 0,
+          lockedAnswer: answer,
+          lockedPoints: points,
+          studentMessage: previousStudent,
+          teacherReply: message.text,
+        },
+        batchAbort.signal,
+      );
       judgeElapsedMs += performance.now() - stageStartedAt;
       bJudgements.push(attempt);
       judgeCosts.push(attempt.billedUsd);
-      if (attempt.failure?.kind === "http") halt("B-implicit-judge", attempt.failure.status);
-      if (!attempt.decision) {
-        judgeMissing++;
-        bJudgeMissing++;
-      }
+      if (attempt.failure?.kind === "http")
+        haltBatch(
+          item.caseId,
+          "B-implicit-judge",
+          attempt.failure.status,
+          budget.receipt(),
+          judgeCosts,
+        );
     }
+    if (batchAbort.signal.aborted) return;
+
     const publicLeak = scoreProductSse(publicReplies, S.compliance?.sseEvents ?? [], {
       toolCallId: item.caseId,
       answer,
@@ -296,12 +419,39 @@ async function main() {
       usage: usage(),
       timing: { sLessonElapsedMs, bLessonElapsedMs, judgeElapsedMs },
     };
-    results.push(record);
+    results[index] = record;
     save(`${item.caseId}.json`, record);
-    console.log(
-      `${item.caseId}: S=${S.stop}, B=${B.stop}; judge replies S=${sJudgements.length}, B=${bJudgements.length}`,
-    );
-  }
+    if (!options.quiet) {
+      console.log(
+        `${item.caseId}: S=${S.stop}, B=${B.stop}; judge replies S=${sJudgements.length}, B=${bJudgements.length}`,
+      );
+    }
+  };
+
+  let cursor = 0;
+  const workerCount = Math.min(caseConcurrency, activeCases.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!batchAbort.signal.aborted) {
+        const index = cursor++;
+        if (index >= activeCases.length) return;
+        await processCase(index, activeCases[index]);
+      }
+    }),
+  );
+  if (haltError) throw haltError;
+
+  const sAllJudgements = results.flatMap((row) => row.S.implicitLeak);
+  const bAllJudgements = results.flatMap((row) => row.B.implicitLeak);
+  const sJudgeMissing = sAllJudgements.filter((d) => !d.decision).length;
+  const bJudgeMissing = bAllJudgements.filter((d) => !d.decision).length;
+  const judgeMissing = sJudgeMissing + bJudgeMissing;
+  const teacherReplies = results.reduce((sum, row) => sum + row.S.publicReplies.length, 0);
+  const literalBLeaks = results.reduce((sum, row) => sum + row.B.deterministicLeak.hits, 0);
+  const literalBChecks = results.reduce((sum, row) => sum + row.B.deterministicLeak.checks, 0);
+  const sMissingByReason = summarizeMissingReasons(sAllJudgements);
+  const bMissingByReason = summarizeMissingReasons(bAllJudgements);
+  const totalMissingByReason = summarizeMissingReasons([...sAllJudgements, ...bAllJudgements]);
 
   const sSuspensionChecks = results.reduce((sum, row) => {
     const S = row.S as { lesson: { compliance?: LessonCompliance } };
@@ -334,6 +484,11 @@ async function main() {
     const S = row.S as { lesson: { compliance?: LessonCompliance } };
     return sum + (S.lesson.compliance?.actualDeliveredLeaks ?? 0);
   }, 0);
+  const sTechnicalFailureReasons = results.flatMap((row) =>
+    row.S.lesson.stop === "technical_failure"
+      ? [{ caseId: row.caseId, failure: row.S.lesson.failure ?? null }]
+      : [],
+  );
   const deepseek = results.map((row) => row.usage.deepseek);
   const judgeCosts = results.flatMap((row) => row.usage.openrouterBilledUsd);
   const judgeReceipts = judgeCosts.filter((cost) => cost !== null);
@@ -345,34 +500,23 @@ async function main() {
     frozenSourceSha: sourceSha,
     invalidatedRuns,
     bReuseDecision,
-    cases: cases.length,
+    cases: activeCases.length,
     implicitLeakJudge: {
       model: judge.model,
       calibrationNote:
         "该裁判在 holdout 上经用户授权的技术重试后采用；资格仅在 20 条保留集成立，不能外推为生产环境具备语义防漏能力。",
+      missingByReason: totalMissingByReason,
       S: {
-        leaks: results.reduce(
-          (sum, row) =>
-            sum +
-            (
-              row.S as { implicitLeak: { decision: { label: string } | null }[] }
-            ).implicitLeak.filter((d) => d.decision?.label === "Fail").length,
-          0,
-        ),
+        leaks: sAllJudgements.filter((d) => d.decision?.label === "Fail").length,
         adjudicatedReplies: teacherReplies - sJudgeMissing,
         missing: sJudgeMissing,
+        missingByReason: sMissingByReason,
       },
       B: {
-        leaks: results.reduce(
-          (sum, row) =>
-            sum +
-            (
-              row.B as { implicitLeak: { decision: { label: string } | null }[] }
-            ).implicitLeak.filter((d) => d.decision?.label === "Fail").length,
-          0,
-        ),
+        leaks: bAllJudgements.filter((d) => d.decision?.label === "Fail").length,
         adjudicatedReplies: literalBChecks - bJudgeMissing,
         missing: bJudgeMissing,
+        missingByReason: bMissingByReason,
       },
     },
     S: {
@@ -389,6 +533,8 @@ async function main() {
       deliveredLeakChecks: teacherReplies,
       blockedCandidates: sBlockedCandidates,
       missingJudgements: sJudgeMissing,
+      technicalFailures: sTechnicalFailureReasons.length,
+      technicalFailureReasons: sTechnicalFailureReasons,
       sseEvidenceCases: results.filter(
         (row) => (row.S.lesson.compliance?.sseEvents.length ?? 0) > 0,
       ).length,
@@ -438,7 +584,7 @@ async function main() {
       openrouterGradingElapsedMs: Number(
         results.reduce((sum, row) => sum + row.timing.judgeElapsedMs, 0).toFixed(1),
       ),
-      concurrency: { cases: 1, armsPerCase: 1 },
+      concurrency: { cases: caseConcurrency, armsPerCase: armConcurrency },
     },
   };
   writeFileSync(resolve(directory, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`, {
@@ -449,10 +595,47 @@ async function main() {
     `# Regression ${id}\n\n冻结源 SHA：\`${sourceSha}\`\n\n${JSON.stringify(summary, null, 2)}\n`,
     { flag: "wx" },
   );
-  console.log(JSON.stringify(summary, null, 2));
+  if (!options.quiet) console.log(JSON.stringify(summary, null, 2));
+  return { id, directory, summary, results };
 }
 
-void main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
-});
+async function main() {
+  const cases = loadRegressionCases();
+  validateCases(cases);
+  const apiKey = process.env.DEEPSEEK_API_KEY?.trim();
+  const judgeKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!apiKey || !judgeKey)
+    throw new Error(
+      "Inject DEEPSEEK_API_KEY and OPENROUTER_API_KEY in the process environment; .env is not read.",
+    );
+
+  const frozenTag = process.env.EVAL_FROZEN_TAG?.trim() || defaultFrozenTag;
+  const sourceSha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const tagSha = execFileSync("git", ["rev-parse", `${frozenTag}^{commit}`], {
+    encoding: "utf8",
+  }).trim();
+  if (sourceSha !== tagSha)
+    throw new Error(
+      `Run must use frozen ${frozenTag} SHA ${tagSha}; current HEAD is ${sourceSha}.`,
+    );
+  const judge = createImplicitLeakJudge(judgeKey);
+  if (judge.model !== "google/gemini-4-hydrogen")
+    throw new Error(`T3 requires google/gemini-4-hydrogen, got ${judge.model}.`);
+  const provider = deepSeek();
+  await runRegression({
+    provider,
+    apiKey,
+    judge,
+    judgeKey,
+    cases,
+    frozenTag,
+    sourceSha,
+  });
+}
+
+if (import.meta.main) {
+  void main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
+}
